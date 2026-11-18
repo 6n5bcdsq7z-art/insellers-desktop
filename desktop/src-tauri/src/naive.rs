@@ -18,7 +18,7 @@ pub fn available_protocol(kind: &str) -> bool {
         let major = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()
             .filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|v| v.trim().split('.').next()?.parse::<u32>().ok()).unwrap_or(0);
-        if major < match kind { "tuic" | "anytls" => 26, "mieru" => 12, _ => 13 } { return false; }
+        if major < match kind { "tuic" | "anytls" => 26, "mieru" | "trusttunnel" => 12, _ => 13 } { return false; }
     }
     std::env::current_exe().ok().and_then(|p| p.parent().map(|dir| {
         dir.join(executable_name(kind)).is_file()
@@ -177,6 +177,16 @@ mod tests {
     fn fixture() -> Value { json!({"protocol":"naive","server":"r1.insellers.su","server_port":26443,
         "username":format!("n_{}","a".repeat(64)),"password":"b".repeat(64),"expires_ms":2000,
         "dns":{"url":"https://vpn.insellers.su/dns-query/fixture","host":"vpn.insellers.su","ip":"89.110.97.227"}}) }
+    #[test] fn trusttunnel_uses_moscow_tls_and_rejects_direct_or_expired_access() {
+        let mut p=fixture(); p["protocol"]=json!("trusttunnel");p["server_ipv4"]=json!("89.110.97.227");
+        let c=engine(&p,INNER,1000).unwrap();let text=c.as_str().unwrap();
+        assert!(text.contains("hostname = \"r1.insellers.su\""));
+        assert!(text.contains("89.110.97.227:26443"));assert!(text.contains("skip_verification = false"));
+        assert!(text.contains("[listener.socks]"));assert!(text.contains("127.0.0.1:"));
+        p["server_ipv4"]=json!("176.124.198.72");assert!(engine(&p,INNER,1000).is_err());
+        p["server_ipv4"]=json!("89.110.97.227");assert!(engine(&p,INNER,2001).is_err());
+        p["password"]=json!("injected\nsetting=true");assert!(engine(&p,INNER,1000).is_err());
+    }
     #[test] fn actual_engine_and_dns_preserve_tls_and_credentials() {
         let p=fixture();let c=engine(&p,INNER,1000).unwrap();
         assert!(c["proxy"].as_str().unwrap().starts_with("https://n_"));
