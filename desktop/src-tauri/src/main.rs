@@ -1121,9 +1121,27 @@ async fn acquire_connect_request(app: &AppHandle) -> Result<ConnectRequest, Stri
     vpn::notify(app, "error", "Предыдущее подключение ещё завершается. Попробуйте подключиться ещё раз.");
     Err("BUSY_TIMEOUT".into())
 }
+fn parse_bootstrap_error(raw: &str) -> Option<(&str, &str, &str)> {
+    let payload = raw.strip_prefix("BOOTSTRAP:")?;
+    let mut parts = payload.splitn(3, ':');
+    let stage = parts.next()?;
+    let code = parts.next()?;
+    let message = parts.next()?;
+    if stage.is_empty() || code.is_empty() || message.is_empty() { None }
+    else { Some((stage, code, message)) }
+}
+
 async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), String> {
     let _request = acquire_connect_request(&app).await?;
     vpn::cancel_reconnect();
+    // Connect is also an explicit state refresh. A webview may replay it after
+    // the tunnel has become healthy; restarting the running core caused
+    // duplicate vpn.connected events and a brief interruption.
+    if vpn_running(&app) {
+        telemetry::set_trigger("");
+        if let Some(w) = app.get_webview_window("main") { let _ = w.eval(&vpn::replay_status_script()); }
+        return Ok(());
+    }
     // 01.10 (владелец): портал Wi-Fi - сначала войти в сеть (иначе ложные «не подключается»); повтор в течение минуты - без проверки
     let captive = !vpn_running(&app) && telemetry::captive().await;
     if CONNECT_CANCEL.load(std::sync::atomic::Ordering::SeqCst) != _request.cancelled_at { return Err("CANCELLED".into()); }
@@ -1142,9 +1160,10 @@ async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), St
         }
         Err(e) if e == "CANCELLED" => { telemetry::result("cancelled", "", ""); vpn::notify(&app, "disconnected", ""); Err(e) }   // нажали «Отключить» во время подключения
         Err(e) if e.starts_with("BOOTSTRAP:") => {
-            let message = e.trim_start_matches("BOOTSTRAP:");
-            telemetry::result("failed", "config", message);
-            remote_log("vpn.bootstrap_error", serde_json::json!({"err": message}));
+            let (stage, code, message) = parse_bootstrap_error(&e)
+                .unwrap_or(("config", "BOOTSTRAP_UNCLASSIFIED", e.trim_start_matches("BOOTSTRAP:")));
+            telemetry::result("failed", stage, code);
+            remote_log("vpn.bootstrap_error", serde_json::json!({"stage": stage, "code": code, "err": message}));
             if vpn_running(&app) {
                 vpn::notify(&app, "connected", "Не удалось получить новые настройки. Сохранили текущее подключение.");
             } else {
@@ -1153,9 +1172,14 @@ async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), St
             Err(message.to_string())
         }
         Err(e) => {
-            let stage = if e.starts_with("OTHER_VPN:") || e.starts_with("TUN_FAILED:") { "tunnel" } else if e.contains("подписк") || e.contains("доступ") || e.contains("конфиг") { "config" } else { "handshake" };
-            telemetry::result("failed", stage, &e);
-            remote_log("vpn.start_error", serde_json::json!({"err": e}));
+            let (stage, code) = if e.starts_with("OTHER_VPN:") { ("tunnel", "OTHER_VPN") }
+                else if e.starts_with("TUN_FAILED:") { ("tunnel", "TUN_FAILED") }
+                else if e.contains("не передаёт данные") { ("traffic", "NO_TRAFFIC") }
+                else if e.contains("Не удалось подключиться") { ("handshake", "NO_WORKING_PATH") }
+                else if e.contains("подписк") || e.contains("доступ") || e.contains("конфиг") { ("config", "CONFIG_REJECTED") }
+                else { ("handshake", "CONNECT_FAILED") };
+            telemetry::result("failed", stage, code);
+            remote_log("vpn.start_error", serde_json::json!({"stage": stage, "code": code, "err": e}));
             vpn::stop(&app);
             // код other_vpn — страница покажет подсказку
             if let Some(m) = e.strip_prefix("OTHER_VPN:") { vpn::notify_code(&app, "error", m, "other_vpn"); }

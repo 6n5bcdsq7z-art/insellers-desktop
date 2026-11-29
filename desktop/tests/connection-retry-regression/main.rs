@@ -59,12 +59,15 @@ mod request {
  static STARTS:AtomicUsize=AtomicUsize::new(0);
  static STOPPED:AtomicUsize=AtomicUsize::new(0);
  static RELEASE:AtomicBool=AtomicBool::new(false);
+ static RUNNING:AtomicBool=AtomicBool::new(false);
+ static START_ERROR:Mutex<Option<String>>=Mutex::new(None);
+ static RESULT:Mutex<Option<(String,String,String)>>=Mutex::new(None);
  static EVENTS:Mutex<Vec<String>>=Mutex::new(vec![]);
- fn vpn_running(_: &AppHandle)->bool{false}
+ fn vpn_running(_: &AppHandle)->bool{RUNNING.load(Ordering::SeqCst)}
  fn remote_log(_: &str,_:()){}
  struct Sleep(bool);impl Future for Sleep {type Output=();fn poll(mut self:Pin<&mut Self>,_:&mut Context<'_>)->Poll<()>{if self.0{Poll::Ready(())}else{self.0=true;Poll::Pending}}}
  async fn tokio_sleep(_:u64){Sleep(false).await}
- mod telemetry {pub async fn captive()->bool{false}pub fn attempt(_: &str){}pub fn result(_: &str,_:&str,_:&str){}pub fn set_stop_reason(_: &str){}}
+ mod telemetry {use super::*;pub async fn captive()->bool{false}pub fn attempt(_: &str){}pub fn set_trigger(_:&str){}pub fn result(kind:&str,stage:&str,code:&str){*RESULT.lock().unwrap()=Some((kind.into(),stage.into(),code.into()));}pub fn set_stop_reason(_: &str){}}
  mod vpn {
   use super::*;
   pub fn cancel_reconnect(){}
@@ -79,15 +82,32 @@ mod request {
     if self.first&&!RELEASE.load(Ordering::SeqCst){return Poll::Pending;}
     Poll::Ready(if STOPPED.load(Ordering::SeqCst)!=self.stopped{Err("CANCELLED".into())}else{Ok(())})
   }}
-  pub async fn start(_:AppHandle)->Result<(),String>{let first=STARTS.fetch_add(1,Ordering::SeqCst)==0;Start{first,stopped:STOPPED.load(Ordering::SeqCst)}.await}
+  pub async fn start(_:AppHandle)->Result<(),String>{let first=STARTS.fetch_add(1,Ordering::SeqCst)==0;if let Some(e)=START_ERROR.lock().unwrap().clone(){return Err(e);}Start{first,stopped:STOPPED.load(Ordering::SeqCst)}.await}
   pub async fn start_user(a:AppHandle)->Result<(),String>{start(a).await}
  }
  // ACTUAL_REQUEST
- fn reset(){CONNECT_REQUEST.store(false,Ordering::SeqCst);STARTS.store(0,Ordering::SeqCst);STOPPED.store(0,Ordering::SeqCst);RELEASE.store(false,Ordering::SeqCst);REPLAYS.store(0,Ordering::SeqCst);EVENTS.lock().unwrap().clear();}
+ fn reset(){CONNECT_REQUEST.store(false,Ordering::SeqCst);STARTS.store(0,Ordering::SeqCst);STOPPED.store(0,Ordering::SeqCst);RELEASE.store(false,Ordering::SeqCst);REPLAYS.store(0,Ordering::SeqCst);RUNNING.store(false,Ordering::SeqCst);*START_ERROR.lock().unwrap()=None;*RESULT.lock().unwrap()=None;EVENTS.lock().unwrap().clear();}
  #[test] fn duplicate_click_replays_state_without_duplicate_start(){
    reset();let mut first=std::pin::pin!(vpn_connect_mode(AppHandle,true));assert!(poll(first.as_mut()).is_pending());
    assert_eq!(ready(vpn_connect_mode(AppHandle,true)),Err("BUSY".into()));assert_eq!(STARTS.load(Ordering::SeqCst),1);assert_eq!(REPLAYS.load(Ordering::SeqCst),1);
    RELEASE.store(true,Ordering::SeqCst);assert_eq!(ready(first),Ok(()));
+ }
+ #[test] fn connect_while_engine_running_replays_without_restart_or_duplicate_connected_event(){
+   reset();RUNNING.store(true,Ordering::SeqCst);EVENTS.lock().unwrap().push("connected".into());
+   assert_eq!(ready(vpn_connect_mode(AppHandle,true)),Ok(()));
+   assert_eq!(STARTS.load(Ordering::SeqCst),0);assert_eq!(REPLAYS.load(Ordering::SeqCst),1);
+   assert_eq!(*EVENTS.lock().unwrap(),vec!["connected"]);
+ }
+ #[test] fn bootstrap_error_keeps_human_message_and_reports_exact_stage_code(){
+   reset();*START_ERROR.lock().unwrap()=Some("BOOTSTRAP:PROFILE:MISSING:Нет сохранённого профиля".into());
+   assert_eq!(ready(vpn_connect_mode(AppHandle,true)),Err("Нет сохранённого профиля".into()));
+   assert_eq!(*RESULT.lock().unwrap(),Some(("failed".into(),"PROFILE".into(),"MISSING".into())));
+   assert_eq!(EVENTS.lock().unwrap().last().unwrap(),"error");
+ }
+ #[test] fn bootstrap_parser_requires_stage_code_and_message(){
+   assert_eq!(parse_bootstrap_error("BOOTSTRAP:PROFILE:MISSING:Нет сохранённого профиля"),Some(("PROFILE","MISSING","Нет сохранённого профиля")));
+   assert_eq!(parse_bootstrap_error("BOOTSTRAP:PROFILE::Нет профиля"),None);
+   assert_eq!(parse_bootstrap_error("Нет сохранённого профиля"),None);
  }
  #[test] fn connect_after_cancel_waits_for_previous_request_then_starts(){
    reset();let mut first=std::pin::pin!(vpn_connect_mode(AppHandle,true));assert!(poll(first.as_mut()).is_pending());vpn_disconnect(AppHandle);

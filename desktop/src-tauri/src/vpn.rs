@@ -476,6 +476,37 @@ fn cached_profile(last: &std::path::Path, account: &str, url: &str, choice: &str
     if !cache_matches(&value, account, url, choice) || !value["config"].is_object() { return None; }
     Some(value["config"].clone())
 }
+fn bootstrap_error(stage: &str, code: &str, message: impl Into<String>) -> String {
+    format!("BOOTSTRAP:{stage}:{code}:{}", message.into())
+}
+
+fn subscription_bootstrap_error(message: String) -> String {
+    let code = if message == "Нет связи с сервером" { "UNAVAILABLE" }
+        else if message == "Сервер ответил неверно" { "INVALID_RESPONSE" }
+        else if message.contains("Нет активной") { "NO_ACCESS" }
+        else if message.starts_with("Сервер отклонил") { "HTTP_REJECTED" }
+        else { "FAILED" };
+    bootstrap_error("SUBSCRIPTION", code, message)
+}
+
+fn profile_bootstrap_error(message: String) -> String {
+    let code = if message.contains("Нет сохранённой конфигурации")
+        || message.contains("Нет сохранённого профиля") { "CACHE_MISSING" }
+        else if message.contains("не отдаёт конфигурацию") { "INVALID_RESPONSE" }
+        else if message.contains("отсутствует в подписке") { "PROTOCOL_MISSING" }
+        else if message.starts_with("Сервер отклонил") { "HTTP_REJECTED" }
+        else { "UNAVAILABLE" };
+    bootstrap_error("PROFILE", code, message)
+}
+
+fn awg_bootstrap_error(message: String) -> String {
+    let code = if message.starts_with("Нет активной") { "NO_ACCESS" }
+        else if message.starts_with("Достигнут лимит") { "DEVICE_LIMIT" }
+        else if message == "Сервер ответил неверно" { "INVALID_RESPONSE" }
+        else { "CONFIG_UNAVAILABLE" };
+    bootstrap_error("AWG", code, message)
+}
+
 fn save_profile(last: &std::path::Path, bytes: &[u8], account: &str, url: &str, choice: &str) -> bool {
     let config: Value = match serde_json::from_slice(bytes) { Ok(v) => v, Err(_) => return false };
     crate::private_file::write_private_bytes(last,
@@ -1414,13 +1445,12 @@ async fn start_with_expected(app: AppHandle, user_requested: bool, expected: Opt
 
 async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stopped>, my_gen: u32) -> Result<(), String> {
     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); } // queued recovery cannot adopt a newer Cancel/Connect
-    let bootstrap_error = |e: String| format!("BOOTSTRAP:{e}");
     let token = crate::load_token();
     let guest = crate::guest_load();
-    if token.is_empty() && guest.is_none() { return Err(bootstrap_error("Войдите через Telegram".into())); }
+    if token.is_empty() && guest.is_none() { return Err(bootstrap_error("AUTH", "LOGIN_REQUIRED", "Войдите через Telegram")); }
     let guest_sub0: Option<String> = guest.as_ref().map(|(u, _)| u.rsplit('/').next().unwrap_or("").to_string());
-    let client = http().map_err(&bootstrap_error)?;
-    let dir = data_dir(&app).map_err(&bootstrap_error)?;
+    let client = http().map_err(|e| bootstrap_error("NETWORK", "HTTP_CLIENT", e))?;
+    let dir = data_dir(&app).map_err(|e| bootstrap_error("STORAGE", "DATA_DIR", e))?;
     // 26.09: последняя рабочая конфигурация. Если наш сервер напрямую недоступен (сеть режет vpn.insellers.su или Мак
     // ещё не отошёл после закрытия другого VPN) - подключаемся по ней, а не пишем «Нет связи с сервером», пока Happ работает.
     let last = dir.join("config.last.json");
@@ -1440,12 +1470,12 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             Err(e) => match guest {
                 Some(g) => g,
                 None => {
-                    if (e == "Нет связи с сервером" || e == "Сервер ответил неверно") && fresh_last(&last) { (String::new(), 0u64) } else { return Err(bootstrap_error(e)) }
+                    if (e == "Нет связи с сервером" || e == "Сервер ответил неверно") && fresh_last(&last) { (String::new(), 0u64) } else { return Err(subscription_bootstrap_error(e)) }
                 }
             },
         }
     } else {
-        guest.ok_or_else(|| bootstrap_error("Гостевой доступ закончился - войдите через Telegram".into()))?
+        guest.ok_or_else(|| bootstrap_error("AUTH", "GUEST_EXPIRED", "Гостевой доступ закончился - войдите через Telegram"))?
     };
     crate::remote_log("vpn.bootstrap", json!({"ms":bootstrap_started.elapsed().as_millis() as u64,"stage":"metadata"}));
     let offline = url.is_empty();   // сервер недоступен - едем по сохранённой конфигурации
@@ -1458,17 +1488,17 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
     }
     let url = if offline {
         saved_selection.as_ref().map(|(u, _)| u.clone())
-            .ok_or_else(|| bootstrap_error("Нет сохранённых настроек выбранного протокола. Повторите подключение при доступной подписке".into()))?
+            .ok_or_else(|| bootstrap_error("PROFILE", "CACHE_MISSING", "Нет сохранённых настроек выбранного протокола. Повторите подключение при доступной подписке"))?
     } else { url };
     let choice = if token.is_empty() { String::new() } else {
         match requested_choice {
             Ok(choice) => choice,
             Err(error) => saved_selection.as_ref().filter(|(u, _)| *u == url).map(|(_, c)| c.clone())
-                .ok_or_else(|| bootstrap_error(error))?,
+                .ok_or_else(|| bootstrap_error("SUBSCRIPTION", "CHOICE_UNAVAILABLE", error))?,
         }
     };
     if !token.is_empty() && !write_selection(&dir, &token, &url, &choice) {
-        return Err(bootstrap_error("Не удалось сохранить выбранный протокол".into()));
+        return Err(bootstrap_error("STORAGE", "SELECTION_WRITE_FAILED", "Не удалось сохранить выбранный протокол"));
     }
     // Explicit AWG is never silently replaced with Xray, including during its old cooldown.
     let guest_sub = if token.is_empty() { guest_sub0.clone() } else { None };
@@ -1477,13 +1507,13 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         match got {
             Ok(conf) => {
                 let p = dir.join("awg.conf");
-                std::fs::write(&p, &conf).map_err(|e| bootstrap_error(e.to_string()))?;
+                std::fs::write(&p, &conf).map_err(|e| bootstrap_error("STORAGE", "AWG_CONFIG_WRITE_FAILED", format!("Не удалось сохранить конфигурацию AmneziaWG: {e}")))?;
                 // 28.09 (00000c): с маршрутизатором wireproxy слушает только внутренний SOCKS, вход 38808/38809 - у маршрутизатора
-                let _ = std::fs::write(dir.join("awg-inner.conf"), awg_inner(&conf));
+                std::fs::write(dir.join("awg-inner.conf"), awg_inner(&conf)).map_err(|e| bootstrap_error("STORAGE", "AWG_INNER_WRITE_FAILED", format!("Не удалось сохранить внутреннюю конфигурацию AmneziaWG: {e}")))?;
                 Some(p)
             }
             Err(e) => {
-                if choice == "amneziawg" { return Err(bootstrap_error(e)); }
+                if choice == "amneziawg" { return Err(awg_bootstrap_error(e)); }
                 // нет доступа (402) / лимит устройств (409) - не отказ AWG: центр диагностики не должен штрафовать путь
                 let ev = if e.starts_with("Нет активной") || e.starts_with("Достигнут лимит") { "vpn.awg_unavailable" } else { "vpn.awg_fallback" };
                 crate::remote_log(ev, json!({"err": e})); None
@@ -1493,28 +1523,29 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
     // Obtain usable configuration before disconnecting another working VPN.
     // A failed bootstrap must leave that connectivity path available.
     let naive_profile = if matches!(choice.as_str(), "naive" | "tuic" | "mieru" | "anytls" | "trusttunnel") {
-        if !crate::naive::available_protocol(&choice) { return Err(bootstrap_error("Движок выбранного протокола не установлен или не поддерживает эту ОС".into())); }
+        if !crate::naive::available_protocol(&choice) { return Err(bootstrap_error("ENGINE", "NOT_AVAILABLE", "Движок выбранного протокола не установлен или не поддерживает эту ОС")); }
         let cached = cached_profile(&last, &token, &url, &choice);
         let profile = if cached_bootstrap {
-            cached.ok_or_else(|| bootstrap_error("Нет сохранённого профиля".into()))?
+            cached.ok_or_else(|| bootstrap_error("PROFILE", "CACHE_MISSING", "Нет сохранённого профиля"))?
         } else {
-            match subscription_text(&client, &crate::naive::subscription_url_for(&url, &choice)?).await {
-                Ok((raw, _)) => serde_json::from_str::<Value>(&raw).map_err(|_| bootstrap_error("Неверный профиль".into()))?,
-                Err(e) if e == "SUB_UNAVAILABLE" => cached.ok_or_else(|| bootstrap_error("Профиль временно недоступен".into()))?,
-                Err(e) => return Err(bootstrap_error(e)),
+            let profile_url = crate::naive::subscription_url_for(&url, &choice).map_err(profile_bootstrap_error)?;
+            match subscription_text(&client, &profile_url).await {
+                Ok((raw, _)) => serde_json::from_str::<Value>(&raw).map_err(|_| bootstrap_error("PROFILE", "INVALID", "Неверный профиль"))?,
+                Err(e) if e == "SUB_UNAVAILABLE" => cached.ok_or_else(|| bootstrap_error("PROFILE", "UNAVAILABLE", "Профиль временно недоступен"))?,
+                Err(e) => return Err(profile_bootstrap_error(e)),
             }
         };
         if profile["protocol"].as_str() != Some(choice.as_str()) {
-            return Err(bootstrap_error("Сервер выдал другой протокол".into()));
+            return Err(bootstrap_error("PROFILE", "PROTOCOL_MISMATCH", "Сервер выдал другой протокол"));
         }
-        crate::naive::engine(&profile, crate::naive::INNER, crate::now_ms()).map_err(bootstrap_error)?;
+        crate::naive::engine(&profile, crate::naive::INNER, crate::now_ms()).map_err(|e| bootstrap_error("ENGINE", "PROFILE_INVALID", e))?;
         Some(profile)
     } else { None };
     crate::remote_log("vpn.selection", json!({"protocol": choice}));
     let is_naive = naive_profile.is_some();
     let prepared_candidates = if awg_path.is_none() && !is_naive {
         Some(xray_candidates(&app, &client, &url, cached_bootstrap, &choice, &dir, &last, &token).await
-            .map_err(bootstrap_error)?)
+            .map_err(profile_bootstrap_error)?)
     } else { None };
     if awg_path.is_some() && AWG_ROUTER {
         let _ = ensure_geo(&app, &dir).await;
@@ -1557,19 +1588,21 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
     if let Some(ref profile) = naive_profile {
         notify(&app, "connecting", "Запускаем выбранный протокол…");
         let path = dir.join("naive.json");
-        let engine = crate::naive::engine(profile, crate::naive::INNER, crate::now_ms())?;
+        let engine = crate::naive::engine(profile, crate::naive::INNER, crate::now_ms())
+            .map_err(|e| bootstrap_error("CONFIG", "ROUTER_INVALID", e))?;
         let (ad_direct, ad_tunnel) = ad_policy(&dir);
-        let router = crate::naive::router_with_ad_policy(profile, crate::now_ms(), &ad_direct, &ad_tunnel)?;
+        let router = crate::naive::router_with_ad_policy(profile, crate::now_ms(), &ad_direct, &ad_tunnel)
+            .map_err(|e| bootstrap_error("CONFIG", "ROUTER_INVALID", e))?;
         let settings = engine.as_str().map(str::to_owned).unwrap_or_else(|| engine.to_string());
-        if !crate::private_file::write_private(&path, &settings) { return Err("Не удалось сохранить настройки".into()); }
+        if !crate::private_file::write_private(&path, &settings) { return Err(bootstrap_error("STORAGE", "PROFILE_WRITE_FAILED", "Не удалось сохранить настройки")); }
         let launched = launch(&app, crate::naive::binary_name(&choice), vec![path.to_string_lossy().to_string()], &dir)
             .and_then(|_| launch_router_value(&app, &dir, &router));
-        if let Err(e) = launched { kill_child(&app); let _ = std::fs::remove_file(&path); return Err(e); }
+        if let Err(e) = launched { kill_child(&app); let _ = std::fs::remove_file(&path); return Err(bootstrap_error("ENGINE", "START_FAILED", e)); }
         if cur_gen(&app) != my_gen { kill_child(&app); let _ = std::fs::remove_file(&path); return Err("CANCELLED".into()); }
         let passed = link_ok_within(15).await;
         let _ = std::fs::remove_file(&path);
         if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
-        if !passed { kill_child(&app); return Err("Выбранный протокол не передаёт данные".into()); }
+        if !passed { kill_child(&app); return Err(bootstrap_error("ENGINE", "NO_TRAFFIC", "Выбранный протокол не передаёт данные")); }
         set_cur_path(&choice); set_cur_desc(&choice);
         let _ = save_profile(&last, profile.to_string().as_bytes(), &token, &url, &choice);
     }
@@ -1578,14 +1611,16 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let inner = dir.join("awg-inner.conf");
         let mut routed = false;
         if AWG_ROUTER && inner.exists() {
-            launch(&app, "wireproxy", vec!["-c".into(), inner.to_string_lossy().to_string()], &dir)?;
+            launch(&app, "wireproxy", vec!["-c".into(), inner.to_string_lossy().to_string()], &dir)
+                .map_err(|e| bootstrap_error("ENGINE", "AWG_START_FAILED", e))?;
             match launch_router(&app, &dir) {
                 Ok(()) => routed = true,
                 Err(e) => { crate::remote_log("vpn.router_fail", json!({"err": e})); kill_child(&app); }
             }
         }
         if !routed {
-            launch(&app, "wireproxy", vec!["-c".into(), path.to_string_lossy().to_string()], &dir)?;
+            launch(&app, "wireproxy", vec!["-c".into(), path.to_string_lossy().to_string()], &dir)
+                .map_err(|e| bootstrap_error("ENGINE", "AWG_START_FAILED", e))?;
         }
         crate::remote_log("vpn.awg_router", json!({"on": routed}));
         if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
@@ -1593,7 +1628,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         if link_ok_within(15).await { is_awg = true; set_cur_path("awg"); }
         else {
             kill_child(&app);
-            if choice == "amneziawg" { return Err("AmneziaWG не отвечает. Выберите другой сервер или протокол".into()); }
+            if choice == "amneziawg" { return Err(bootstrap_error("ENGINE", "AWG_NO_TRAFFIC", "AmneziaWG не отвечает. Выберите другой сервер или протокол")); }
             set_awg_off(&dir);
             crate::remote_log("vpn.awg_fallback", json!({"err": "no traffic at start"}));
             notify(&app, "connecting", "Связь слабая - пробуем другие пути…");
@@ -1605,7 +1640,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             Some(cands) => cands,
             // AWG already had a complete configuration before teardown. Only
             // fetch the alternative if that connection actually failed.
-            None => xray_candidates(&app, &client, &url, cached_bootstrap, &choice, &dir, &last, &token).await?,
+            None => xray_candidates(&app, &client, &url, cached_bootstrap, &choice, &dir, &last, &token).await.map_err(profile_bootstrap_error)?,
         };
         let path = dir.join("config.json");
         let total = cands.len();
@@ -1614,8 +1649,9 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             if i > 0 { notify(&app, "connecting", &format!("Путь не отвечает - пробуем другой ({}/{})…", i + 1, total)); }
             let bytes = serde_json::to_vec(&cfg).unwrap();
-            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-            launch(&app, "xray", vec!["run".into(), "-c".into(), path.to_string_lossy().to_string()], &dir)?;
+            std::fs::write(&path, &bytes).map_err(|e| bootstrap_error("STORAGE", "XRAY_CONFIG_WRITE_FAILED", format!("Не удалось сохранить конфигурацию Xray: {e}")))?;
+            launch(&app, "xray", vec!["run".into(), "-c".into(), path.to_string_lossy().to_string()], &dir)
+                .map_err(|e| bootstrap_error("ENGINE", "START_FAILED", e))?;
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             let desc = path_desc(&cfg);
             tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(700))).await.ok();
@@ -1636,8 +1672,8 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         // Never cache or activate a path for which no payload was transferred.
         match ok_cfg {
             Some(b) => { if !token.is_empty() { let _ = save_profile(&last, &b, &token, &url, &choice); } }   // запасная копия - только проверенная
-            None if manual_choice(&choice) => return Err("Не удалось подключиться. Попробуйте другой протокол".into()),
-            None => return Err("Связь не установилась - проверьте интернет и нажмите «Включить» ещё раз".into()),
+            None if manual_choice(&choice) => return Err(bootstrap_error("CONNECT", "NO_WORKING_PATH", "Не удалось подключиться. Попробуйте другой протокол")),
+            None => return Err(bootstrap_error("CONNECT", "NO_WORKING_PATH", "Связь не установилась - проверьте интернет и нажмите «Включить» ещё раз")),
         }
     }
     if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
