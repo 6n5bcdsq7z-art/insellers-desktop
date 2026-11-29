@@ -573,9 +573,18 @@ async fn measure_full_variants(vs: Vec<Value>, lat: &str, big: &str, want: usize
 fn variant_failure(err: &str, got: usize, want: usize) -> &'static str {
     let text = err.to_lowercase();
     if want > 0 && got > 0 && got < want { return "payload_cutoff"; }
-    if ["reset", "eof", "closed", "broken pipe"].iter().any(|s| text.contains(s)) { return "connection_reset"; }
+    if ["unknownhost", "name or service not known", "failed to lookup", "nodename nor servname",
+        "no address associated", "dns error"].iter().any(|s| text.contains(s)) { return "dns_failed"; }
+    if ["network is unreachable", "network unreachable", "no route to host", "no route"].iter().any(|s| text.contains(s)) {
+        return "network_unreachable";
+    }
+    if ["reset", "eof", "closed", "broken pipe", "unexpected end"].iter().any(|s| text.contains(s)) { return "connection_reset"; }
+    if ["unauthorized", "forbidden", "http 401", "http 403", "auth failed", "authentication"].iter().any(|s| text.contains(s)) {
+        return "auth_failed";
+    }
+    if ["protocol", "unsupported", "bad config", "invalid config"].iter().any(|s| text.contains(s)) { return "protocol_error"; }
     if ["tls", "handshake", "certificate", "ssl"].iter().any(|s| text.contains(s)) { return "tls_failed"; }
-    if ["connect", "refused", "unreachable", "no route"].iter().any(|s| text.contains(s)) { return "tcp_failed"; }
+    if ["connect", "refused", "unreachable"].iter().any(|s| text.contains(s)) { return "tcp_failed"; }
     if ["timeout", "timed out", "would block"].iter().any(|s| text.contains(s)) {
         return if got > 0 { "payload_stalled" } else { "timeout" };
     }

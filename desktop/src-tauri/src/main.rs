@@ -96,6 +96,7 @@ fn save_token(t: &str) -> (bool, bool) {
 const GUEST_PREFIX: &str = "https://direct.insellers.su/vpn/";
 // 27.09 (владелец, tasks/0000): ограниченный режим БЕССРОЧНЫЙ - срок страницы не проверяем, ссылка действует, пока её не отзовут
 const GUEST_MAX_MS: u64 = 31 * 86_400_000;
+const VARIANT_REFRESH_MS: u64 = 15 * 60_000;
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -570,7 +571,8 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     // 01.10: «Не работает?» - воронка мимо туннеля, ответ событием window "ins:funnel"
     probeFunnel: function () {{ inv("probe_funnel"); }},
     // 29.11: старт приложения и выбор протокола - дешёвый RTT-замер всех видимых маршрутов
-    probeVariants: function () {{ inv("probe_variants"); }}
+    probeVariants: function () {{ inv("probe_variants"); }},
+    probeVariantsBackground: function () {{ inv("probe_variants_background"); }}
   }};
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).
   var send = function (cmd, args) {{
@@ -720,7 +722,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
             }
             if p.event() == tauri::webview::PageLoadEvent::Finished && p.url().host_str() == Some(HOST) {
                 let _ = w.eval(&vpn::replay_status_script());
-                refresh_protocol_variants(w.app_handle().clone(), "app_open");
+                refresh_protocol_variants(w.app_handle().clone(), "app_open", false);
             }
         })
         // 29.09: запрос НОВОГО окна (ссылка target=_blank или window.open внутри рекламного iframe - это нажатие на рекламу)
@@ -938,9 +940,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Старт приложения / выбор протокола: обновить RTT и доступность всех видимых маршрутов.
-/// Результат уже сохранён backend-ом; общее событие заставляет Mini App перечитать status.
-fn refresh_protocol_variants(app: AppHandle, source: &'static str) {
+/// Старт приложения и фон: не чаще раза в 15 минут обновить RTT и доступность маршрутов.
+/// Ручная кнопка «Повторить» передаёт force=true. Результат сохраняет backend;
+/// событие заставляет страницу перечитать готовый status, не задерживая первый экран.
+fn refresh_protocol_variants(app: AppHandle, source: &'static str, force: bool) {
     let dir = match data_path("") {
         Some(p) => p,
         None => {
@@ -948,9 +951,23 @@ fn refresh_protocol_variants(app: AppHandle, source: &'static str) {
             return;
         }
     };
+    let stamp = dir.join("quick_variants_last");
+    let now = now_ms();
+    if !force {
+        let last = std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+        if last > 0 && now >= last && now - last < VARIANT_REFRESH_MS {
+            let detail = serde_json::json!({"ok": true, "source": source, "reason": "cached", "at": now}).to_string();
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:protocol-probe',{{detail:{detail}}}))"));
+            }
+            return;
+        }
+    }
+    // Both background and manual rounds reset the ordinary 15-minute timer.
+    let _ = write_private(&stamp, &now.to_string());
     tauri::async_runtime::spawn(async move {
         let ok = crate::probe::run_variants(&app, &dir, load_token(), true).await;
-        let detail = serde_json::json!({"ok": ok, "source": source, "reason": source, "at": now_ms()}).to_string();
+        let detail = serde_json::json!({"ok": ok, "source": source, "reason": if ok { "done" } else { source }, "at": now_ms()}).to_string();
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:protocol-probe',{{detail:{detail}}}))"));
         }
@@ -1005,7 +1022,8 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
                 let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:funnel',{{detail:{d}}}))"));
             }
         }
-        "probe_variants" => refresh_protocol_variants(app, "picker"),
+        "probe_variants" => refresh_protocol_variants(app, "picker", true),
+        "probe_variants_background" => refresh_protocol_variants(app, "picker_bg", false),
         "set_access" => ACCESS_UNTIL.store(arg["ms"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         _ => {}
     }
@@ -1392,6 +1410,16 @@ fn main() {
                 loop {
                     let _ = check_update(h.clone(), None).await;
                     tokio_sleep(30 * 60).await;
+                }
+            });
+            // Пинги и доступность протоколов обновляются фоном каждые 15 минут.
+            // После выхода из сна due-check сразу выполняет пропущенный раунд.
+            let ph = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio_sleep(3).await;
+                loop {
+                    refresh_protocol_variants(ph.clone(), "background", false);
+                    tokio_sleep(15 * 60).await;
                 }
             });
             Ok(())
