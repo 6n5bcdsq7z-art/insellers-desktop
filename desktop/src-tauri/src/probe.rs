@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 fn one(t: &Value, want: usize, deadline: Instant) -> Value {
@@ -541,55 +542,102 @@ async fn get_via(port: u16, url: &str, max: usize, secs: u64) -> (u64, usize, St
     (t0.elapsed().as_millis() as u64, got, err)
 }
 
-pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String) {
-    use tauri_plugin_shell::ShellExt;
-    // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
-    let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
-    if token.is_empty() { skip("no_token"); return; }
-    if low_power() || battery_low() { skip("power"); return; }
-    if user_busy().await { skip("user_busy"); return; }
-    let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return };
-    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return; } };
-    let base = sub.split('?').next().unwrap_or("").to_string();
-    let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
-    let plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi")).send().await {
-        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        _ => { skip("no_plan"); return; }
-    };
-    let vs = plan["variants"].as_array().cloned().unwrap_or_default();
-    if vs.is_empty() { skip("empty_plan"); return; }
-    let _ = std::fs::write(dir.join("vprobe_last"), crate::now_ms().to_string());
-    let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
-    let path = dir.join("probe-variants.json");
-    if std::fs::write(&path, plan["config"].to_string()).is_err() { skip("write_config"); return; }
-    let ps = path.to_string_lossy().to_string();
-    let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
-        Ok(x) => x,
-        Err(e) => { skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return; }
-    };
-    crate::tokio_sleep(2).await;
-    let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
-    let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
-    let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
+async fn measure_full_variants(vs: Vec<Value>, lat: &str, big: &str, want: usize) -> Vec<Value> {
     let mut out = Vec::new();
     for v in vs {
         let id = v["id"].as_str().unwrap_or("").to_string();
         let p = v["port"].as_u64().unwrap_or(0) as u16;
-        let (hs, _, e1) = get_via(p, &lat, 1024, 10).await;
+        let (hs, _, e1) = get_via(p, lat, 1024, 10).await;
         if !e1.is_empty() { out.push(json!({"id": id, "ok": false, "err": e1, "hs_ms": hs})); continue; }
-        let (rtt, _, e2) = get_via(p, &lat, 1024, 10).await;
+        let (rtt, _, e2) = get_via(p, lat, 1024, 10).await;
         if !e2.is_empty() {
             out.push(json!({"id": id, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
             continue;
         }
-        let (ms, got, e3) = get_via(p, &big, want, 15).await;
+        let (ms, got, e3) = get_via(p, big, want, 15).await;
         let ok = e3.is_empty() && got >= want;
         let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "kb": ((got as f64) / 102.4).round() / 10.0});
         if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
         if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
         out.push(r);
     }
+    out
+}
+
+async fn measure_quick_variants(vs: &[Value], lat: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for chunk in vs.chunks(8) {
+        let mut jobs = tokio::task::JoinSet::new();
+        for v in chunk {
+            let id = v["id"].as_str().unwrap_or("").to_string();
+            let p = v["port"].as_u64().unwrap_or(0) as u16;
+            let url = lat.to_string();
+            jobs.spawn(async move {
+                let (rtt, _, err) = get_via(p, &url, 1024, 5).await;
+                let mut r = json!({"id": id, "ok": err.is_empty(), "hs_ms": rtt, "rtt_ms": rtt});
+                if !err.is_empty() { r["err"] = json!(err); }
+                r
+            });
+        }
+        while let Some(joined) = jobs.join_next().await {
+            match joined {
+                Ok(r) => out.push(r),
+                Err(e) => out.push(json!({"id": "", "ok": false, "err": format!("probe task: {e}")})),
+            }
+        }
+    }
+    out
+}
+
+static QUICK_VARIANTS_RUNNING: AtomicBool = AtomicBool::new(false);
+struct QuickVariantsGuard;
+impl Drop for QuickVariantsGuard {
+    fn drop(&mut self) { QUICK_VARIANTS_RUNNING.store(false, AtomicOrdering::Release); }
+}
+
+pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, quick: bool) -> bool {
+    use tauri_plugin_shell::ShellExt;
+    // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
+    let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
+    let _quick_guard = if quick {
+        if QUICK_VARIANTS_RUNNING.swap(true, AtomicOrdering::AcqRel) {
+            skip("busy");
+            return false;
+        }
+        Some(QuickVariantsGuard)
+    } else { None };
+    if token.is_empty() { skip("no_token"); return false; }
+    if !quick && (low_power() || battery_low()) { skip("power"); return false; }
+    if !quick && user_busy().await { skip("user_busy"); return false; }
+    let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return false };
+    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return false; } };
+    let base = sub.split('?').next().unwrap_or("").to_string();
+    let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
+    let fast = if quick { "&fast=1" } else { "" };
+    let plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi{fast}")).send().await {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
+        _ => { skip("no_plan"); return false; }
+    };
+    let vs = plan["variants"].as_array().cloned().unwrap_or_default();
+    if vs.is_empty() { skip("empty_plan"); return false; }
+    if !quick {
+        let _ = std::fs::write(dir.join("vprobe_last"), crate::now_ms().to_string());
+        let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
+    }
+    let path = dir.join("probe-variants.json");
+    if std::fs::write(&path, plan["config"].to_string()).is_err() { skip("write_config"); return false; }
+    let ps = path.to_string_lossy().to_string();
+    let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
+        Ok(x) => x,
+        Err(e) => { skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return false; }
+    };
+    crate::tokio_sleep(2).await;
+    let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
+    let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
+    let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
+    let out = if quick { measure_quick_variants(&vs, &lat).await }
+              else { measure_full_variants(vs, &lat, &big, want).await };
     let _ = child.kill();
     drop(rx);
     let _ = std::fs::remove_file(&path);
@@ -600,6 +648,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let st = match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", &token)
         .json(&body).send().await { Ok(r) => r.status().as_u16().to_string(), Err(e) => e.to_string().chars().take(100).collect() };
     crate::remote_log("probe.variants", json!({"ok": st == "200", "n": n, "passed": passed, "post": st}));
+    st == "200"
 }
 
 // ---- «Не работает?» (01.10, владелец): воронка мимо туннеля по нажатию - InsellersNative.probeFunnel() -> событие ins:funnel ----

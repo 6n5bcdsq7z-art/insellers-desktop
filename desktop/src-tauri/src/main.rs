@@ -568,7 +568,9 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     // 29.09: проверка ЧЕРЕЗ туннель из ядра - ответ событием window "ins:probe" {{ok, ms, how}} и в window.__INS_PROBE
     probe: function () {{ inv("probe"); }},
     // 01.10: «Не работает?» - воронка мимо туннеля, ответ событием window "ins:funnel"
-    probeFunnel: function () {{ inv("probe_funnel"); }}
+    probeFunnel: function () {{ inv("probe_funnel"); }},
+    // 29.11: старт приложения и выбор протокола - дешёвый RTT-замер всех видимых маршрутов
+    probeVariants: function () {{ inv("probe_variants"); }}
   }};
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).
   var send = function (cmd, args) {{
@@ -718,6 +720,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
             }
             if p.event() == tauri::webview::PageLoadEvent::Finished && p.url().host_str() == Some(HOST) {
                 let _ = w.eval(&vpn::replay_status_script());
+                refresh_protocol_variants(w.app_handle().clone(), "app_open");
             }
         })
         // 29.09: запрос НОВОГО окна (ссылка target=_blank или window.open внутри рекламного iframe - это нажатие на рекламу)
@@ -935,6 +938,25 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Старт приложения / выбор протокола: обновить RTT и доступность всех видимых маршрутов.
+/// Результат уже сохранён backend-ом; общее событие заставляет Mini App перечитать status.
+fn refresh_protocol_variants(app: AppHandle, source: &'static str) {
+    let dir = match data_path("") {
+        Some(p) => p,
+        None => {
+            remote_log("probe.variants", serde_json::json!({"ok": false, "stage": "skip", "why": "no_data_dir"}));
+            return;
+        }
+    };
+    tauri::async_runtime::spawn(async move {
+        let ok = crate::probe::run_variants(&app, &dir, load_token(), true).await;
+        let detail = serde_json::json!({"ok": ok, "source": source, "reason": source, "at": now_ms()}).to_string();
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:protocol-probe',{{detail:{detail}}}))"));
+        }
+    });
+}
+
 /// Команды со страницы (через перехват навигации /__native/…).
 async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
     remote_log("native.cmd", serde_json::json!({"cmd": cmd}));
@@ -983,6 +1005,7 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
                 let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:funnel',{{detail:{d}}}))"));
             }
         }
+        "probe_variants" => refresh_protocol_variants(app, "picker"),
         "set_access" => ACCESS_UNTIL.store(arg["ms"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         _ => {}
     }

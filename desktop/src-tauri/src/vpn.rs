@@ -1793,7 +1793,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                 }
                 // 26.09 ночь: замер вариантов конфигурации для диагностической машины (раз в час, ~0.5 МБ)
                 if crate::probe::variants_due(&d) {
-                    crate::probe::run_variants(&pr, &d, crate::load_token()).await;
+                    crate::probe::run_variants(&pr, &d, crate::load_token(), false).await;
                 }
             }
             crate::tokio_sleep(300).await;
