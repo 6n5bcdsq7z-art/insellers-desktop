@@ -1,4 +1,5 @@
 name: desktop
+run-name: Desktop ${{ inputs.request_id || github.run_id }}
 # Сборка INSELLERS VPN для Windows и macOS и публикация на vpn.insellers.su/app/desktop/.
 # Запуск: вручную (Actions → desktop → Run workflow) или пушем тега desktop-v*.
 permissions:
@@ -7,6 +8,10 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      request_id:
+        description: "Optional caller correlation ID"
+        required: false
+        default: ""
       notes:
         description: "Что нового (показывается в обновлении)"
         required: false
@@ -29,10 +34,14 @@ on:
         required: false
         default: "candidate"
   # расписание GitHub (cron) ни разу не сработало - ночную сборку запускает таймер Hetzner insellers-desktop-nightly (04:15 UTC)
+  push:
+    tags:
+      - "desktop-v*"
+      - "desktop-release-*"
 
 # новая сборка отменяет ещё идущую старую (публикация при этом строго по очереди)
 concurrency:
-  group: desktop-build-${{ github.ref }}
+  group: desktop-build
   cancel-in-progress: true
 
 jobs:
@@ -47,11 +56,23 @@ jobs:
       - id: c
         env:
           REQUESTED_VERSION: ${{ inputs.release_version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VER="${REQUESTED_VERSION:-1.0.$((GITHUB_RUN_NUMBER + 100))}"
-          [[ "$VER" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "Invalid release version"; exit 1; }
+          git fetch --no-tags origin ci-logs:refs/remotes/origin/ci-logs
+          git ls-tree -r --name-only refs/remotes/origin/ci-logs candidates > "$RUNNER_TEMP/desktop-release-files"
+          python3 .github/test_release_version.py
+          VER=$(python3 .github/release_version.py --requested="$REQUESTED_VERSION" --run-number "$GITHUB_RUN_NUMBER" --files "$RUNNER_TEMP/desktop-release-files")
+          python3 - "$VER" "$RUNNER_TEMP/release-reservation.json" <<'PY'
+          import base64,json,os,sys
+          version=sys.argv[1]
+          metadata={'version':version,'build_run':int(os.environ['GITHUB_RUN_ID']),'source_commit':os.environ['GITHUB_SHA']}
+          json.dump({'message':'reserve desktop '+version,'branch':'ci-logs','content':base64.b64encode(json.dumps(metadata).encode()).decode()},open(sys.argv[2],'w'))
+          PY
+          for record in "candidates/reserved-$VER.json" "builds/by-run/$GITHUB_RUN_ID.json"; do
+            gh api -X PUT "repos/${{ github.repository }}/contents/$record" --input "$RUNNER_TEMP/release-reservation.json" >/dev/null
+          done
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ -n "$(git log --since='25 hours ago' --format=%h -- desktop)" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "push" ] || [ -n "$(git log --since='25 hours ago' --format=%h -- desktop)" ]; then
             echo build=true >> "$GITHUB_OUTPUT"; else echo build=false >> "$GITHUB_OUTPUT"; echo "desktop/ не менялась - сборки нет"; fi
 
   build:
@@ -64,7 +85,7 @@ jobs:
           - os: windows-latest
             args: "--bundles nsis"
             rust_targets: ""
-          - os: macos-latest
+          - os: macos-15-intel
             args: "--target universal-apple-darwin --bundles app,dmg"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
           - os: ubuntu-22.04
@@ -165,17 +186,27 @@ jobs:
           fi
           chmod +x "$out"/ins-helper-* "$out"/sing-box-*; ls -la "$out"
       - name: Stage pinned protocol engines in candidate
-        if: inputs.protocol_engines
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.protocol_engines }}
         env:
-          REQUESTED_STAGE: ${{ inputs.stage }}
+          REQUESTED_STAGE: ${{ github.event.inputs.stage || (startsWith(github.ref_name, 'desktop-release-') && 'all' || 'candidate') }}
         run: |
           set -euo pipefail
-          test "$REQUESTED_STAGE" = candidate
+          case "$REQUESTED_STAGE" in candidate|all) ;; *) echo "Unsupported release stage: $REQUESTED_STAGE"; exit 1 ;; esac
           target=x86_64-unknown-linux-gnu
           if [ "$RUNNER_OS" = macOS ]; then target=universal-apple-darwin; fi
           if [ "$RUNNER_OS" = Windows ]; then target=x86_64-pc-windows-msvc; fi
           python3 ../ops/deploy/protocol_desktop_stage.py --desktop . --target "$target" --cache "$RUNNER_TEMP/protocol-archives" --output "$RUNNER_TEMP/protocol-bundle"
           echo "PROTOCOL_CONFIG=$RUNNER_TEMP/protocol-bundle/all/protocols.tauri.json" >> "$GITHUB_ENV"
+      - name: Verify the actual Pegas executable version
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.protocol_engines }}
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows) PEGAS=src-tauri/binaries/trusttunnel-x86_64-pc-windows-msvc.exe ;;
+            macOS) PEGAS=src-tauri/binaries/trusttunnel-universal-apple-darwin ;;
+            Linux) PEGAS=src-tauri/binaries/trusttunnel-x86_64-unknown-linux-gnu ;;
+          esac
+          test "$("$PEGAS" --version | tr -d '\r')" = "trusttunnel_client 1.1.12"
       - name: Сборка (+ подпись обновлений)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -224,7 +255,7 @@ jobs:
             lipo "$APP/Contents/MacOS/$binary" -verify_arch arm64 x86_64
           done
           if [ -n "${PROTOCOL_CONFIG:-}" ]; then
-            for binary in naive tuic mieru; do
+            for binary in naive tuic mieru trusttunnel; do
               test -x "$APP/Contents/MacOS/$binary"
               lipo "$APP/Contents/MacOS/$binary" -verify_arch arm64 x86_64
               codesign --verify --strict "$APP/Contents/MacOS/$binary"
@@ -275,11 +306,14 @@ jobs:
     needs: [changes, build]
     # 26.09: Linux не обязателен - Mac и Windows публикуются, даже если упала только Linux-сборка (проверка ниже: без
     # файлов Mac/Windows публикации нет). Итог «что не собралось» пишет ночной скрипт владельцу.
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     concurrency: { group: desktop-publish, cancel-in-progress: false }   # публикации строго по очереди
     timeout-minutes: 45
     steps:
+      # The artifact archive contains binaries and signatures. The verifier comes from this commit.
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - name: Номер версии (1.0.(100 + номер запуска) - новее 1.0.36 из основного репо)
         env:
           RELEASE_VERSION: ${{ needs.changes.outputs.version }}
@@ -292,31 +326,56 @@ jobs:
           KEY: ${{ secrets.DESKTOP_UPLOAD_KEY }}
           NOTES: ${{ github.event.inputs.notes }}
           NOTES_EN: ${{ github.event.inputs.notes_en }}
-          STAGE: ${{ github.event.inputs.stage || 'candidate' }}
+          STAGE: ${{ github.event.inputs.stage || (startsWith(github.ref_name, 'desktop-release-') && 'all' || 'candidate') }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd art && ls -la
           up() { # имя на сервере без пробелов
             local src="$1" dst="$2"
+            local response="$RUNNER_TEMP/upload-$dst.response"
             echo "upload $dst ($(du -h "$src" | cut -f1))"
             curl -fS --retry 3 --retry-delay 5 --max-time 900 -X POST -T "$src" -H "Content-Type: application/octet-stream" \
-              -w "  http=%{http_code} time=%{time_total}s speed=%{speed_upload}B/s\n" -o /tmp/resp.txt \
+              -w "  http=%{http_code} time=%{time_total}s speed=%{speed_upload}B/s\n" -o "$response" \
               -H "X-CI-Key: $KEY" "https://vpn.insellers.su/api/ci/desktop-upload?name=$dst&ver=$VER" 2>&1 | tee -a ../publish.log
-            cat /tmp/resp.txt | tee -a ../publish.log; echo | tee -a ../publish.log
+            cat "$response" | tee -a ../publish.log; echo | tee -a ../publish.log
           }
-          WIN=$(ls *-setup.exe 2>/dev/null | head -1); MACTGZ=$(ls *.app.tar.gz 2>/dev/null | head -1); DMG=$(ls *.dmg 2>/dev/null | head -1)
-          APPIMG=$(ls *.AppImage 2>/dev/null | head -1); DEB=$(ls *.deb 2>/dev/null | head -1)
-          [ -n "$WIN" ] && [ -n "$MACTGZ" ] && [ -n "$DMG" ] || { echo "нет сборки Mac или Windows - не публикуем" | tee -a ../publish.log; exit 1; }
-          [ -n "$APPIMG" ] || echo "Linux не собрался - публикуем Mac и Windows без него" | tee -a ../publish.log
-          up "$WIN" "INSELLERS-VPN-setup.exe" > ../up1.log 2>&1 &
-          up "$DMG" "INSELLERS-VPN.dmg" > ../up2.log 2>&1 &
-          up "$MACTGZ" "INSELLERS-VPN-mac.app.tar.gz" > ../up3.log 2>&1 &
-          MACTARSIG=$(ls *.app.tar.sig 2>/dev/null | head -1)   # 27.09: подпись распакованного tar - для дельта-обновлений
-          [ -n "$MACTARSIG" ] && { up "$MACTARSIG" "INSELLERS-VPN-mac.app.tar.sig" > ../up6.log 2>&1 & }
-          [ -n "$APPIMG" ] && { up "$APPIMG" "INSELLERS-VPN.AppImage" > ../up4.log 2>&1 & }
-          [ -n "$DEB" ] && { up "$DEB" "INSELLERS-VPN.deb" > ../up5.log 2>&1 & }
-          fail=0; for j in $(jobs -p); do wait $j || fail=1; done
+          pick() {
+            find . -maxdepth 1 -type f -name "$1" -print -quit
+          }
+          # find returns status 0 even when an optional artifact is absent.
+          # Plain ls/head assignments abort under set -e/pipefail before the
+          # preflight can report which release file is missing.
+          WIN=$(pick '*-setup.exe'); MACTGZ=$(pick '*.app.tar.gz'); DMG=$(pick '*.dmg')
+          APPIMG=$(pick '*.AppImage'); DEB=$(pick '*.deb')
+          MACTARSIG=$(pick '*.app.tar.sig')
+          for required in "$WIN" "$MACTGZ" "$DMG" "$APPIMG" "$DEB" "$MACTARSIG" "$WIN.sig" "$MACTGZ.sig" "$APPIMG.sig"; do
+            [[ -n "$required" && -s "$required" ]] || { echo "Missing required release artifact"; exit 1; }
+          done
+          verify() {
+            python3 "$GITHUB_WORKSPACE/ops/deploy/verify_tauri_signature.py" \
+              --config "$GITHUB_WORKSPACE/desktop/src-tauri/tauri.conf.json" \
+              --file "$1" --signature "$2"
+          }
+          verify "$WIN" "$WIN.sig"
+          verify "$MACTGZ" "$MACTGZ.sig"
+          verify "$APPIMG" "$APPIMG.sig"
+          gunzip -c "$MACTGZ" > "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
+          verify "$RUNNER_TEMP/INSELLERS-VPN.app.tar" "$MACTARSIG"
+          rm -f "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
+          # Save PIDs at launch. A fast failure may already be absent from jobs -p.
+          pids=()
+          # Preserve per-file upload diagnostics even if one upload exits early
+          # or a later manifest/provenance step fails.
+          trap 'cat ../up*.log >> ../publish.log 2>/dev/null || true' EXIT
+          up "$WIN" "INSELLERS-VPN-setup.exe" > ../up1.log 2>&1 & pids+=("$!")
+          up "$DMG" "INSELLERS-VPN.dmg" > ../up2.log 2>&1 & pids+=("$!")
+          up "$MACTGZ" "INSELLERS-VPN-mac.app.tar.gz" > ../up3.log 2>&1 & pids+=("$!")
+          up "$APPIMG" "INSELLERS-VPN.AppImage" > ../up4.log 2>&1 & pids+=("$!")
+          up "$DEB" "INSELLERS-VPN.deb" > ../up5.log 2>&1 & pids+=("$!")
+          up "$MACTARSIG" "INSELLERS-VPN-mac.app.tar.sig" > ../up6.log 2>&1 & pids+=("$!")
+          fail=0
+          for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
           cat ../up*.log >> ../publish.log || true
           [ $fail = 0 ] || { echo "upload failed"; exit 1; }
           python3 - <<PY
@@ -326,6 +385,7 @@ jobs:
           mac = {"signature": sig("$MACTGZ.sig"), "url": base + "INSELLERS-VPN-mac.app.tar.gz"}
           latest = {
             "version": os.environ["VER"],
+            "build_run": int(os.environ["GITHUB_RUN_ID"]), "source_commit": os.environ["GITHUB_SHA"],
             "notes": os.environ.get("NOTES") or "Обновление INSELLERS VPN",
             **({"notes_en": os.environ["NOTES_EN"]} if os.environ.get("NOTES_EN", "").strip() else {}),
             "pub_date": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
