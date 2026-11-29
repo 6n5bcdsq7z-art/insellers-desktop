@@ -17,7 +17,7 @@ let nonce=null;
 for(const [method,cmd,args]of cases){bridge[method](...args);const u=new URL(s.location.href,'https://vpn.insellers.su');assert.equal(u.pathname,'/__native/'+cmd);assert(/^[0-9a-f]{64}$/.test(u.searchParams.get('n')));if(nonce===null)nonce=u.searchParams.get('n');assert.equal(u.searchParams.get('n'),nonce);assert.doesNotThrow(()=>JSON.parse(u.searchParams.get('a')));n++;}
 s.intervals[0]();assert.equal(new URL(s.location.href,'https://vpn.insellers.su').pathname,'/__native/page_alive');assert.equal(new URL(s.location.href,'https://vpn.insellers.su').searchParams.get('n'),nonce);n++;
 const states=JSON.parse(fs.readFileSync(process.argv[2]+'.status.json','utf8'));
-const expected=['','','naive','','tuic','','tuic\";window.pwned=1;//'];
+const expected=['','','naive','naive','','tuic','','tuic\";window.pwned=1;//'];
 assert.equal(states.length,expected.length);
 for(let i=0;i<states.length;i++){vm.runInContext(states[i],s.ctx);const before=s.location.href;const diag=JSON.parse(bridge.getDiag());assert.deepEqual(Object.keys(diag),['path_now']);assert.equal(diag.path_now,expected[i]);assert.equal(s.location.href,before);assert.equal(s.ctx.window.pwned,undefined);n++;}
 console.log(n+' actual-generated bridge/origin/watchdog checks PASS');

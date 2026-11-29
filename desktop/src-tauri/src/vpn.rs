@@ -1339,7 +1339,13 @@ fn status_message(state: &str, msg: &str, code: &str, path: &str) -> String {
 fn publish_status(state: &str, msg: &str, code: &str, path: &str, connection_wanted: bool) -> Option<String> {
     if state == "connected" && !connection_wanted { return None; }
     let path = if state == "connected" { path } else { "" };
-    *PUBLIC_STATUS.lock().unwrap() = (state.into(), msg.into(), code.into(), path.into());
+    let next = (state.into(), msg.into(), code.into(), path.into());
+    let mut current = PUBLIC_STATUS.lock().unwrap();
+    // Replayed commands and health checks often report the same verified state.
+    // Publish only real transitions; page-load replay remains unconditional so a
+    // newly created webview still receives its initial snapshot.
+    if *current == next { return None; }
+    *current = next;
     Some(status_message(state, msg, code, path))
 }
 pub(crate) fn replay_status_script() -> String {

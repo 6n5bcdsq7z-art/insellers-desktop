@@ -21,6 +21,10 @@ fn main(){
  scripts.push(publish_status("connecting","","","selected_tuic",true).unwrap());
  scripts.push(publish_status("connected","","","naive",true).unwrap());
  assert_eq!(scripts.last().unwrap(), &replay_status_script());
+ assert!(publish_status("connected","","","naive",true).is_none(),"identical verified state must not create a duplicate event");
+ assert_eq!(scripts.last().unwrap(), &replay_status_script());
+ scripts.push(publish_status("connected","settings unchanged","","naive",true).unwrap());
+ assert_eq!(scripts.last().unwrap(), &replay_status_script());
  scripts.push(publish_status("degraded","failed","","tuic",true).unwrap());
  assert!(publish_status("connected","","","tuic",false).is_none());
  assert_eq!(scripts.last().unwrap(), &replay_status_script());
