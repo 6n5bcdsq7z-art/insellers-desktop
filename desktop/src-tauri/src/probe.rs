@@ -548,35 +548,75 @@ async fn measure_full_variants(vs: Vec<Value>, lat: &str, big: &str, want: usize
         let id = v["id"].as_str().unwrap_or("").to_string();
         let p = v["port"].as_u64().unwrap_or(0) as u16;
         let (hs, _, e1) = get_via(p, lat, 1024, 10).await;
-        if !e1.is_empty() { out.push(json!({"id": id, "ok": false, "err": e1, "hs_ms": hs})); continue; }
+        if !e1.is_empty() { out.push(json!({"id": id, "ok": false, "err": e1, "hs_ms": hs,
+            "bytes": 0, "want_bytes": want, "failure_class": variant_failure(&e1, 0, want)})); continue; }
         let (rtt, _, e2) = get_via(p, lat, 1024, 10).await;
         if !e2.is_empty() {
-            out.push(json!({"id": id, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
+            out.push(json!({"id": id, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt,
+                "bytes": 0, "want_bytes": want, "failure_class": variant_failure(&e2, 0, want)}));
             continue;
         }
         let (ms, got, e3) = get_via(p, big, want, 15).await;
         let ok = e3.is_empty() && got >= want;
-        let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "kb": ((got as f64) / 102.4).round() / 10.0});
+        let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms,
+                           "bytes": got, "want_bytes": want, "kb": ((got as f64) / 102.4).round() / 10.0});
         if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
-        if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
+        if !ok {
+            r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3.clone() });
+            r["failure_class"] = json!(variant_failure(&e3, got, want));
+        }
         out.push(r);
     }
     out
 }
 
-async fn measure_quick_variants(vs: &[Value], lat: &str) -> Vec<Value> {
+fn variant_failure(err: &str, got: usize, want: usize) -> &'static str {
+    let text = err.to_lowercase();
+    if ["reset", "eof", "closed", "broken pipe"].iter().any(|s| text.contains(s)) { return "connection_reset"; }
+    if ["tls", "handshake", "certificate", "ssl"].iter().any(|s| text.contains(s)) { return "tls_failed"; }
+    if ["connect", "refused", "unreachable", "no route"].iter().any(|s| text.contains(s)) { return "tcp_failed"; }
+    if ["timeout", "timed out", "would block"].iter().any(|s| text.contains(s)) {
+        return if got > 0 { "payload_stalled" } else { "timeout" };
+    }
+    if want > 0 && got > 0 && got < want { return "payload_cutoff"; }
+    "no_response"
+}
+
+async fn measure_quick_variants(vs: &[Value], lat: &str, small: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    for chunk in vs.chunks(8) {
+    for chunk in vs.chunks(32) {
         let mut jobs = tokio::task::JoinSet::new();
         for v in chunk {
             let id = v["id"].as_str().unwrap_or("").to_string();
             let p = v["port"].as_u64().unwrap_or(0) as u16;
             let url = lat.to_string();
+            let payload = small.to_string();
             jobs.spawn(async move {
-                let (rtt, _, err) = get_via(p, &url, 1024, 5).await;
-                let mut r = json!({"id": id, "ok": err.is_empty(), "hs_ms": rtt, "rtt_ms": rtt});
-                if !err.is_empty() { r["err"] = json!(err); }
-                r
+                let result = tokio::time::timeout(Duration::from_secs(8), async {
+                    let want = 32768usize;
+                    let (rtt, _, e1) = get_via(p, &url, 1024, 3).await;
+                    if !e1.is_empty() {
+                        return json!({"id": id, "ok": false, "hs_ms": rtt, "rtt_ms": rtt, "err": e1,
+                            "bytes": 0, "want_bytes": want, "failure_class": variant_failure(&e1, 0, want)});
+                    }
+                    let (ms, got, e2) = get_via(p, &payload, want, 4).await;
+                    let ok = e2.is_empty() && got >= want;
+                    let mut r = json!({"id": id, "ok": ok, "hs_ms": rtt, "rtt_ms": rtt, "ms": ms,
+                        "bytes": got, "want_bytes": want, "kb": ((got as f64) / 102.4).round() / 10.0});
+                    if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
+                    if !ok {
+                        r["err"] = json!(if e2.is_empty() {
+                            format!("прочитано {} КБ из {}", got / 1024, want / 1024)
+                        } else { e2.clone() });
+                        r["failure_class"] = json!(variant_failure(&e2, got, want));
+                    }
+                    r
+                }).await;
+                match result {
+                    Ok(r) => r,
+                    Err(_) => json!({"id": id, "ok": false, "err": "timeout", "bytes": 0,
+                        "want_bytes": 32768, "failure_class": "timeout"}),
+                }
             });
         }
         while let Some(joined) = jobs.join_next().await {
@@ -599,11 +639,15 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     use tauri_plugin_shell::ShellExt;
     // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
     let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
-    let _quick_guard = if quick {
-        if QUICK_VARIANTS_RUNNING.swap(true, AtomicOrdering::AcqRel) {
-            skip("busy");
-            return false;
+    if quick && QUICK_VARIANTS_RUNNING.swap(true, AtomicOrdering::AcqRel) {
+        // Repeated opens join the active round. Do not emit an immediate no-op
+        // "busy" event before the backend has saved the measurements.
+        while QUICK_VARIANTS_RUNNING.load(AtomicOrdering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        return true;
+    }
+    let _quick_guard = if quick {
         Some(QuickVariantsGuard)
     } else { None };
     if token.is_empty() { skip("no_token"); return false; }
@@ -635,8 +679,9 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     crate::tokio_sleep(2).await;
     let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
     let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
+    let small = plan["urls"]["small"].as_str().unwrap_or(big.as_str()).to_string();
     let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
-    let out = if quick { measure_quick_variants(&vs, &lat).await }
+    let out = if quick { measure_quick_variants(&vs, &lat, &small).await }
               else { measure_full_variants(vs, &lat, &big, want).await };
     let _ = child.kill();
     drop(rx);

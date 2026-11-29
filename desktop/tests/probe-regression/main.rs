@@ -132,9 +132,12 @@ async fn main(){
  for (status,size,max) in [(204,0,1024),(200,131072,131072),(200,2048,1024)] {let p=mock(status,size,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/test",max,2).await;assert!(e.is_empty(),"{e}");assert!(n>=max||status==204);println!("PASS valid {status} {size} bytes");}
  let p=mock(200,64,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/128k",131072,2).await;assert!(e.is_empty()&&n<131072);println!("PASS short payload retains size for caller rejection");
  let p=mock(200,0,true).await;let (ms,n,e)=get_via(p,"http://probe.invalid/204",1024,1).await;assert!(ms<2500&&n==0&&!e.is_empty());println!("PASS timeout bounded");
- let p=sequence(vec![(204,0)]).await;let r=test_quick_variants(&vec![json!({"id":"fixture","port":p})],"http://probe.invalid/204").await;
- assert_eq!(r.len(),1);assert_eq!(r[0]["ok"],true);assert_eq!(r[0]["hs_ms"],r[0]["rtt_ms"]);
- println!("PASS startup/picker quick probe returns reachability and RTT");
+ let p=sequence(vec![(204,0),(200,32768)]).await;let r=test_quick_variants(&vec![json!({"id":"fixture","port":p})],"http://probe.invalid/204","http://probe.invalid/32k").await;
+ assert_eq!(r.len(),1);assert_eq!(r[0]["ok"],true);assert_eq!(r[0]["hs_ms"],r[0]["rtt_ms"]);assert_eq!(r[0]["bytes"],32768);assert_eq!(r[0]["want_bytes"],32768);
+ println!("PASS startup/picker quick probe crosses 32 KiB and returns RTT");
+ let p=sequence(vec![(204,0),(200,16384)]).await;let r=test_quick_variants(&vec![json!({"id":"fixture","port":p})],"http://probe.invalid/204","http://probe.invalid/32k").await;
+ assert_eq!(r[0]["ok"],false);assert_eq!(r[0]["bytes"],16384);assert_eq!(r[0]["failure_class"],"payload_cutoff");
+ println!("PASS quick probe reports an exact 16 KiB payload cutoff");
  for (name,responses,ok) in [
  ("successful three-stage variant",vec![(204,0),(204,0),(200,131072)],true),
  ("first handshake HTTP error",vec![(500,2048)],false),
