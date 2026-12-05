@@ -96,7 +96,6 @@ fn save_token(t: &str) -> (bool, bool) {
 const GUEST_PREFIX: &str = "https://direct.insellers.su/vpn/";
 // 27.09 (владелец, tasks/0000): ограниченный режим БЕССРОЧНЫЙ - срок страницы не проверяем, ссылка действует, пока её не отзовут
 const GUEST_MAX_MS: u64 = 31 * 86_400_000;
-const VARIANT_REFRESH_MS: u64 = 15 * 60_000;
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -569,10 +568,7 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     // 29.09: проверка ЧЕРЕЗ туннель из ядра - ответ событием window "ins:probe" {{ok, ms, how}} и в window.__INS_PROBE
     probe: function () {{ inv("probe"); }},
     // 01.10: «Не работает?» - воронка мимо туннеля, ответ событием window "ins:funnel"
-    probeFunnel: function () {{ inv("probe_funnel"); }},
-    // 29.11: старт приложения и выбор протокола - дешёвый RTT-замер всех видимых маршрутов
-    probeVariants: function () {{ inv("probe_variants"); }},
-    probeVariantsBackground: function () {{ inv("probe_variants_background"); }}
+    probeFunnel: function () {{ inv("probe_funnel"); }}
   }};
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).
   var send = function (cmd, args) {{
@@ -722,7 +718,6 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
             }
             if p.event() == tauri::webview::PageLoadEvent::Finished && p.url().host_str() == Some(HOST) {
                 let _ = w.eval(&vpn::replay_status_script());
-                refresh_protocol_variants(w.app_handle().clone(), "app_open", false);
             }
         })
         // 29.09: запрос НОВОГО окна (ссылка target=_blank или window.open внутри рекламного iframe - это нажатие на рекламу)
@@ -940,40 +935,6 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Старт приложения и фон: не чаще раза в 15 минут обновить RTT и доступность маршрутов.
-/// Ручная кнопка «Повторить» передаёт force=true. Результат сохраняет backend;
-/// событие заставляет страницу перечитать готовый status, не задерживая первый экран.
-fn refresh_protocol_variants(app: AppHandle, source: &'static str, force: bool) {
-    let dir = match data_path("") {
-        Some(p) => p,
-        None => {
-            remote_log("probe.variants", serde_json::json!({"ok": false, "stage": "skip", "why": "no_data_dir"}));
-            return;
-        }
-    };
-    let stamp = dir.join("quick_variants_last");
-    let now = now_ms();
-    if !force {
-        let last = std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
-        if last > 0 && now >= last && now - last < VARIANT_REFRESH_MS {
-            let detail = serde_json::json!({"ok": true, "source": source, "reason": "cached", "at": now}).to_string();
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:protocol-probe',{{detail:{detail}}}))"));
-            }
-            return;
-        }
-    }
-    // Both background and manual rounds reset the ordinary 15-minute timer.
-    let _ = write_private(&stamp, &now.to_string());
-    tauri::async_runtime::spawn(async move {
-        let ok = crate::probe::run_variants(&app, &dir, load_token(), true).await;
-        let detail = serde_json::json!({"ok": ok, "source": source, "reason": if ok { "done" } else { source }, "at": now_ms()}).to_string();
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:protocol-probe',{{detail:{detail}}}))"));
-        }
-    });
-}
-
 /// Команды со страницы (через перехват навигации /__native/…).
 async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
     remote_log("native.cmd", serde_json::json!({"cmd": cmd}));
@@ -1022,8 +983,6 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
                 let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:funnel',{{detail:{d}}}))"));
             }
         }
-        "probe_variants" => refresh_protocol_variants(app, "picker", true),
-        "probe_variants_background" => refresh_protocol_variants(app, "picker_bg", false),
         "set_access" => ACCESS_UNTIL.store(arg["ms"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
         _ => {}
     }
@@ -1139,27 +1098,9 @@ async fn acquire_connect_request(app: &AppHandle) -> Result<ConnectRequest, Stri
     vpn::notify(app, "error", "Предыдущее подключение ещё завершается. Попробуйте подключиться ещё раз.");
     Err("BUSY_TIMEOUT".into())
 }
-fn parse_bootstrap_error(raw: &str) -> Option<(&str, &str, &str)> {
-    let payload = raw.strip_prefix("BOOTSTRAP:")?;
-    let mut parts = payload.splitn(3, ':');
-    let stage = parts.next()?;
-    let code = parts.next()?;
-    let message = parts.next()?;
-    if stage.is_empty() || code.is_empty() || message.is_empty() { None }
-    else { Some((stage, code, message)) }
-}
-
 async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), String> {
     let _request = acquire_connect_request(&app).await?;
     vpn::cancel_reconnect();
-    // Connect is also an explicit state refresh. A webview may replay it after
-    // the tunnel has become healthy; restarting the running core caused
-    // duplicate vpn.connected events and a brief interruption.
-    if vpn_running(&app) {
-        telemetry::set_trigger("");
-        if let Some(w) = app.get_webview_window("main") { let _ = w.eval(&vpn::replay_status_script()); }
-        return Ok(());
-    }
     // 01.10 (владелец): портал Wi-Fi - сначала войти в сеть (иначе ложные «не подключается»); повтор в течение минуты - без проверки
     let captive = !vpn_running(&app) && telemetry::captive().await;
     if CONNECT_CANCEL.load(std::sync::atomic::Ordering::SeqCst) != _request.cancelled_at { return Err("CANCELLED".into()); }
@@ -1178,10 +1119,9 @@ async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), St
         }
         Err(e) if e == "CANCELLED" => { telemetry::result("cancelled", "", ""); vpn::notify(&app, "disconnected", ""); Err(e) }   // нажали «Отключить» во время подключения
         Err(e) if e.starts_with("BOOTSTRAP:") => {
-            let (stage, code, message) = parse_bootstrap_error(&e)
-                .unwrap_or(("config", "BOOTSTRAP_UNCLASSIFIED", e.trim_start_matches("BOOTSTRAP:")));
-            telemetry::result("failed", stage, code);
-            remote_log("vpn.bootstrap_error", serde_json::json!({"stage": stage, "code": code, "err": message}));
+            let message = e.trim_start_matches("BOOTSTRAP:");
+            telemetry::result("failed", "config", message);
+            remote_log("vpn.bootstrap_error", serde_json::json!({"err": message}));
             if vpn_running(&app) {
                 vpn::notify(&app, "connected", "Не удалось получить новые настройки. Сохранили текущее подключение.");
             } else {
@@ -1190,14 +1130,9 @@ async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), St
             Err(message.to_string())
         }
         Err(e) => {
-            let (stage, code) = if e.starts_with("OTHER_VPN:") { ("tunnel", "OTHER_VPN") }
-                else if e.starts_with("TUN_FAILED:") { ("tunnel", "TUN_FAILED") }
-                else if e.contains("не передаёт данные") { ("traffic", "NO_TRAFFIC") }
-                else if e.contains("Не удалось подключиться") { ("handshake", "NO_WORKING_PATH") }
-                else if e.contains("подписк") || e.contains("доступ") || e.contains("конфиг") { ("config", "CONFIG_REJECTED") }
-                else { ("handshake", "CONNECT_FAILED") };
-            telemetry::result("failed", stage, code);
-            remote_log("vpn.start_error", serde_json::json!({"stage": stage, "code": code, "err": e}));
+            let stage = if e.starts_with("OTHER_VPN:") || e.starts_with("TUN_FAILED:") { "tunnel" } else if e.contains("подписк") || e.contains("доступ") || e.contains("конфиг") { "config" } else { "handshake" };
+            telemetry::result("failed", stage, &e);
+            remote_log("vpn.start_error", serde_json::json!({"err": e}));
             vpn::stop(&app);
             // код other_vpn — страница покажет подсказку
             if let Some(m) = e.strip_prefix("OTHER_VPN:") { vpn::notify_code(&app, "error", m, "other_vpn"); }
@@ -1410,16 +1345,6 @@ fn main() {
                 loop {
                     let _ = check_update(h.clone(), None).await;
                     tokio_sleep(30 * 60).await;
-                }
-            });
-            // Пинги и доступность протоколов обновляются фоном каждые 15 минут.
-            // После выхода из сна due-check сразу выполняет пропущенный раунд.
-            let ph = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio_sleep(3).await;
-                loop {
-                    refresh_protocol_variants(ph.clone(), "background", false);
-                    tokio_sleep(15 * 60).await;
                 }
             });
             Ok(())
