@@ -875,6 +875,23 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_tray_icon_event(|tray, e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show_main(tray.app_handle()); }
         });
+    #[cfg(target_os = "macos")]
+    {
+        // A macOS menu bar template uses only this transparent mask, not the Dock artwork.
+        const MASK: [&str; 18] = [
+            "..................", "........##........", ".......####.......",
+            ".......#..#.......", "......#....#......", "......#....#......",
+            ".....#......#.....", ".....#..##..#.....", "....#.##..##.#....",
+            "....##..##..##....", "...#.#..##..#.#...", "...#..##..##..#...",
+            "..#.....##.....#..", "..#............#..", ".################.",
+            ".################.", "..................", "..................",
+        ];
+        let rgba = MASK.iter().flat_map(|row| row.bytes()).flat_map(|p| {
+            [0, 0, 0, if p == b'#' { u8::MAX } else { 0 }]
+        }).collect();
+        tb = tb.icon(tauri::image::Image::new_owned(rgba, 18, 18)).icon_as_template(true);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() { tb = tb.icon(icon.clone()); }
     let tray = tb.build(app)?;
     app.manage(TrayItems { status: status.clone(), toggle: toggle.clone(), open: open.clone(), quit: quit.clone() });
