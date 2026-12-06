@@ -669,7 +669,8 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
     let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
     if token.is_empty() { skip("no_token"); return Err("no_token"); }
-    if low_power() || battery_low() { skip("power"); return Err("power"); }
+    // Protocol checks run on battery and in Low Power Mode. Other telemetry
+    // keeps its own power policy; active traffic and overlapping checks still gate this round.
     if user_busy().await { skip("user_busy"); return Err("user_busy"); }
     let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
