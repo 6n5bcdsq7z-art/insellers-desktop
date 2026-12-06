@@ -734,10 +734,11 @@ impl CheckedSite {
 struct SiteResult { status: &'static str, code: Option<u16>, prefix_bytes: usize }
 impl SiteResult {
     fn skipped() -> Self { Self { status: "not_measured", code: None, prefix_bytes: 0 } }
-    fn event(self, id: &str, site: CheckedSite) -> Value {
+    fn event(self, id: &str, site: CheckedSite, elapsed: Duration) -> Value {
         let mut r = json!({"variantId": id, "site": site.name(), "status": self.status});
         if let Some(code) = self.code { r["httpStatus"] = json!(code); }
         if self.prefix_bytes != 0 { r["prefixBytes"] = json!(self.prefix_bytes); }
+        if self.status == "page_response" { r["elapsedMs"] = json!(elapsed.as_millis().max(1) as u64); }
         r
     }
 }
@@ -825,31 +826,33 @@ impl SiteRound {
             results: std::sync::Mutex::new(Vec::new()),
         }
     }
-    async fn one(&self, port: u16, socks: bool, site: CheckedSite) -> SiteResult {
+    async fn one(&self, id: &str, port: u16, socks: bool, site: CheckedSite) -> Value {
+        let skipped = || SiteResult::skipped().event(id, site, Duration::ZERO);
         use std::sync::atomic::Ordering;
         let _permit = loop {
-            if self.until.saturating_duration_since(Instant::now()) < SITE_REQUEST_TIMEOUT { return SiteResult::skipped(); }
+            if self.until.saturating_duration_since(Instant::now()) < SITE_REQUEST_TIMEOUT { return skipped(); }
             if self.permits.fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| free.checked_sub(1)).is_ok() {
                 break SitePermit(&self.permits);
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
         let scheme = if socks { "socks5h" } else { "http" };
-        let Ok(proxy) = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) else { return SiteResult::skipped(); };
+        let Ok(proxy) = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) else { return skipped(); };
         let Ok(client) = reqwest::Client::builder().proxy(proxy).redirect(reqwest::redirect::Policy::none())
-            .user_agent("InsellersVPN-SiteCheck/1").build() else { return SiteResult::skipped(); };
+            .user_agent("InsellersVPN-SiteCheck/1").build() else { return skipped(); };
         let (url, limit) = site.target();
-        get_site_prefix(&client, url, limit, SITE_REQUEST_TIMEOUT).await
+        let started = Instant::now();
+        get_site_prefix(&client, url, limit, SITE_REQUEST_TIMEOUT).await.event(id, site, started.elapsed())
     }
     async fn route(&self, id: &str, port: u16, socks: bool) {
         use std::sync::atomic::Ordering;
         if self.routes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < SITE_ROUTES_PER_ROUND).then_some(n + 1)
         }).is_err() { return; }
-        let (a, b) = tokio::join!(self.one(port, socks, CheckedSite::Telegram), self.one(port, socks, CheckedSite::Youtube));
+        let (a, b) = tokio::join!(self.one(id, port, socks, CheckedSite::Telegram), self.one(id, port, socks, CheckedSite::Youtube));
         if let Ok(mut results) = self.results.lock() {
-            results.push(a.event(id, CheckedSite::Telegram));
-            results.push(b.event(id, CheckedSite::Youtube));
+            results.push(a);
+            results.push(b);
         }
     }
     fn take(&self) -> Vec<Value> {
