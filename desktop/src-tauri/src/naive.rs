@@ -74,7 +74,7 @@ pub fn engine(profile: &Value, port: u16, now: u64) -> Result<Value, String> {
         || dns["ip"].as_str().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()).is_none() { return Err(invalid()); }
     match profile["protocol"].as_str().unwrap() {
         "trusttunnel" => {
-            if address != "89.110.97.227" { return Err("Не настроен московский вход TrustTunnel".into()); }
+            if address != "94.103.90.173" { return Err("Не настроен московский вход TrustTunnel".into()); }
             // Values above have a restricted alphabet. JSON string quoting is valid TOML here.
             Ok(Value::String(format!("loglevel = \"error\"\nvpn_mode = \"general\"\nkillswitch_enabled = false\nexclusions = []\n[endpoint]\nhostname = {hostname}\naddresses = [{socket}]\nusername = {username}\npassword = {password}\nskip_verification = false\nupstream_protocol = \"http2\"\n[listener.socks]\naddress = {listener}\n",
                 hostname=json!(host), socket=json!(format!("{address}:{remote_port}")), username=json!(user),
@@ -108,8 +108,8 @@ pub fn engine(profile: &Value, port: u16, now: u64) -> Result<Value, String> {
 /// Keep DNS encrypted and certificate-checked; never exempt arbitrary resolvers.
 pub fn direct_dns_ip(profile: &Value) -> Option<&str> {
     (profile["dns"]["host"] == "vpn.insellers.su"
-        && profile["dns"]["ip"] == "89.110.97.227")
-        .then_some("89.110.97.227")
+        && profile["dns"]["ip"] == "94.103.90.173")
+        .then_some("94.103.90.173")
 }
 
 /// These engines carry TCP only. Do not accept a SOCKS UDP association that
@@ -176,15 +176,15 @@ mod tests {
     use super::*;
     fn fixture() -> Value { json!({"protocol":"naive","server":"r1.insellers.su","server_port":26443,
         "username":format!("n_{}","a".repeat(64)),"password":"b".repeat(64),"expires_ms":2000,
-        "dns":{"url":"https://vpn.insellers.su/dns-query/fixture","host":"vpn.insellers.su","ip":"89.110.97.227"}}) }
+        "dns":{"url":"https://vpn.insellers.su/dns-query/fixture","host":"vpn.insellers.su","ip":"94.103.90.173"}}) }
     #[test] fn trusttunnel_uses_moscow_tls_and_rejects_direct_or_expired_access() {
-        let mut p=fixture(); p["protocol"]=json!("trusttunnel");p["server_ipv4"]=json!("89.110.97.227");
+        let mut p=fixture(); p["protocol"]=json!("trusttunnel");p["server_ipv4"]=json!("94.103.90.173");
         let c=engine(&p,INNER,1000).unwrap();let text=c.as_str().unwrap();
         assert!(text.contains("hostname = \"r1.insellers.su\""));
-        assert!(text.contains("89.110.97.227:26443"));assert!(text.contains("skip_verification = false"));
+        assert!(text.contains("94.103.90.173:26443"));assert!(text.contains("skip_verification = false"));
         assert!(text.contains("[listener.socks]"));assert!(text.contains("127.0.0.1:"));
         p["server_ipv4"]=json!("176.124.198.72");assert!(engine(&p,INNER,1000).is_err());
-        p["server_ipv4"]=json!("89.110.97.227");assert!(engine(&p,INNER,2001).is_err());
+        p["server_ipv4"]=json!("94.103.90.173");assert!(engine(&p,INNER,2001).is_err());
         p["password"]=json!("injected\nsetting=true");assert!(engine(&p,INNER,1000).is_err());
     }
     #[test] fn actual_engine_and_dns_preserve_tls_and_credentials() {
@@ -193,7 +193,7 @@ mod tests {
         assert!(c.get("insecure").is_none());
         let r=router(&p,1000).unwrap();
         assert_eq!(r["dns"]["servers"][0],p["dns"]["url"]);
-        assert_eq!(r["dns"]["hosts"]["vpn.insellers.su"],"89.110.97.227");
+        assert_eq!(r["dns"]["hosts"]["vpn.insellers.su"],"94.103.90.173");
         assert_eq!(r["routing"]["rules"][1]["network"],"tcp,udp");
         assert_eq!(r["routing"]["rules"][2]["outboundTag"],"block");
         assert_eq!(r["outbounds"][0]["protocol"], "socks");
@@ -262,7 +262,7 @@ mod tests {
             let r=router(&p,1000).unwrap();
             assert_eq!(requires_tcp_dns(&p), matches!(kind,"naive"|"anytls"));
             assert_eq!(r["inbounds"][0]["settings"]["udp"], !requires_tcp_dns(&p));
-            assert_eq!(direct_dns_ip(&p), Some("89.110.97.227"));
+            assert_eq!(direct_dns_ip(&p), Some("94.103.90.173"));
             assert_eq!(r["dns"]["tag"], "native-dns");
             assert_eq!(r["routing"]["rules"][0], json!({"type":"field","inboundTag":["native-dns"],"outboundTag":"dns-direct"}));
             // TUN DNS uses TCP for TCP-only engines; UDP-capable engines keep
@@ -271,14 +271,14 @@ mod tests {
             assert_eq!(r["routing"]["rules"][1]["outboundTag"], "dns-out");
             assert_eq!(r["dns"]["servers"][0], p["dns"]["url"]);
             let direct=r["outbounds"].as_array().unwrap().iter().find(|o| o["tag"]=="dns-direct").unwrap();
-            assert_eq!(direct["settings"]["redirect"], "89.110.97.227:443");
+            assert_eq!(direct["settings"]["redirect"], "94.103.90.173:443");
             // Ordinary traffic has the original SOCKS default, not freedom.
             assert_eq!(r["outbounds"][0]["tag"], "proxy");
             assert_eq!(r["outbounds"][0]["protocol"], "socks");
         }
     }
     #[test] fn non_owned_or_changed_dns_is_never_exempted() {
-        for (host, ip) in [("vpn.insellers.su","1.1.1.1"), ("other.invalid","89.110.97.227"),
+        for (host, ip) in [("vpn.insellers.su","1.1.1.1"), ("other.invalid","94.103.90.173"),
                            ("n2.insellers.su","212.34.151.212")] {
             let mut p=fixture();p["dns"]=json!({"host":host,"ip":ip,"url":format!("https://{host}/dns-query/fixture")});
             assert_eq!(direct_dns_ip(&p),None);

@@ -14,7 +14,7 @@ def read(s,n):
  return data
 for kind,supported in [('naive',False),('anytls',False),('tuic',True),('mieru',True)]:
  with tempfile.TemporaryDirectory(prefix='native-udp-contract-') as td:
-  root=pathlib.Path(td);root.chmod(0o700);profile={'protocol':kind,'server':'r1.insellers.su','server_port':26446,'username':('m_'+'a'*62 if kind=='mieru' else 'n_'+'a'*64),'password':'b'*64,'uuid':'00000000-0000-4000-8000-000000000001','expires_ms':int(time.time()*1000)+60000,'dns':{'url':'https://vpn.insellers.su/dns-query/fixture','host':'vpn.insellers.su','ip':'89.110.97.227'}}
+  root=pathlib.Path(td);root.chmod(0o700);profile={'protocol':kind,'server':'r1.insellers.su','server_port':26446,'username':('m_'+'a'*62 if kind=='mieru' else 'n_'+'a'*64),'password':'b'*64,'uuid':'00000000-0000-4000-8000-000000000001','expires_ms':int(time.time()*1000)+60000,'dns':{'url':'https://vpn.insellers.su/dns-query/fixture','host':'vpn.insellers.su','ip':'94.103.90.173'}}
   p=root/'profile.json';p.write_text(json.dumps(profile));p.chmod(0o600);subprocess.run([emitter,str(p),str(root),str(port())],check=True,stdout=subprocess.DEVNULL)
   p=root/'router.json';cfg=json.loads(p.read_text());listen=port()
   for i in cfg['inbounds']:i['port']=listen if i['tag']=='socks-in' else port()
