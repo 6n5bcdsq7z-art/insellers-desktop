@@ -708,7 +708,7 @@ async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Valu
 
 // Optional, explicitly requested website HTML checks. The measured samples
 // never go to the server or to the normal background probe pipeline.
-const SITE_REQUESTS_IN_FLIGHT: usize = 4;
+const SITE_REQUESTS_IN_FLIGHT: usize = 6;
 const SITE_ROUTES_PER_ROUND: usize = 20;
 const SITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const SITE_ROUND_BUDGET: Duration = Duration::from_secs(32);
@@ -718,15 +718,16 @@ const SITE_ROUND_BUDGET: Duration = Duration::from_secs(32);
 mod probe_sites_regression;
 
 #[derive(Clone, Copy)]
-enum CheckedSite { Telegram, Youtube }
+enum CheckedSite { Telegram, Youtube, Instagram }
 impl CheckedSite {
     fn name(self) -> &'static str {
-        match self { Self::Telegram => "telegram", Self::Youtube => "youtube" }
+        match self { Self::Telegram => "telegram", Self::Youtube => "youtube", Self::Instagram => "instagram" }
     }
     fn target(self) -> (&'static str, usize) {
         match self {
             Self::Telegram => ("https://web.telegram.org/", 2048),
             Self::Youtube => ("https://www.youtube.com/", 4096),
+            Self::Instagram => ("https://www.instagram.com/", 2048),
         }
     }
 }
@@ -780,7 +781,15 @@ async fn get_site_prefix(client: &reqwest::Client, url: &str, limit: usize, time
     let code = r.status().as_u16();
     let result = |status, prefix_bytes| SiteResult { status, code: Some(code), prefix_bytes };
     match code {
-        300..=399 => return result("redirect", 0),
+        300..=399 => {
+            let login = r.url().host_str() == Some("www.instagram.com")
+                && r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+                    .and_then(|v| r.url().join(v).ok())
+                    .is_some_and(|u| u.scheme() == "https"
+                        && u.host_str() == Some("www.instagram.com")
+                        && u.path().trim_end_matches('/') == "/accounts/login");
+            return result(if login { "login_required" } else { "redirect" }, 0)
+        },
         401 | 403 | 429 | 451 => return result("site_denied", 0),
         200 | 206 => (),
         _ => return result("other_http", 0),
@@ -846,10 +855,12 @@ impl SiteRound {
         if self.routes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < SITE_ROUTES_PER_ROUND).then_some(n + 1)
         }).is_err() { return; }
-        let (a, b) = tokio::join!(self.one(port, socks, CheckedSite::Telegram), self.one(port, socks, CheckedSite::Youtube));
+        let (a, b, c) = tokio::join!(self.one(port, socks, CheckedSite::Telegram),
+            self.one(port, socks, CheckedSite::Youtube), self.one(port, socks, CheckedSite::Instagram));
         if let Ok(mut results) = self.results.lock() {
             results.push(a.event(id, CheckedSite::Telegram));
             results.push(b.event(id, CheckedSite::Youtube));
+            results.push(c.event(id, CheckedSite::Instagram));
         }
     }
     fn take(&self) -> Vec<Value> {
