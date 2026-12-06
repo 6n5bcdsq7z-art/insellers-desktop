@@ -24,7 +24,9 @@ body{display:flex;flex-direction:column;align-items:center;justify-content:cente
 .ring{position:absolute;inset:0;width:100%;height:100%;animation:spin 1.6s linear infinite}
 .ring2{animation:spin 3.4s linear infinite reverse;opacity:.55}
 @keyframes spin{to{transform:rotate(360deg)}}
-.splash-brand{position:relative;width:158px;height:158px;filter:drop-shadow(0 6px 18px rgba(240,190,80,.23))}
+.splash-brand{position:relative;width:168px;height:auto;filter:drop-shadow(0 6px 16px rgba(240,190,80,.23))}
+body.leave{animation:splash-out .18s ease-in both}
+@keyframes splash-out{from{opacity:1}to{opacity:0}}
 .splash-eye-animation{visibility:hidden}
 .splash-brand.has-gaze .splash-eye-animation{visibility:visible}
 
@@ -51,7 +53,7 @@ body.off .bar::after{animation-duration:2.6s;opacity:.5}
 .rep.ok{border-color:#3fbf6a;color:#7ee29a;cursor:default}
 .rep-note{position:fixed;left:24px;right:24px;bottom:128px;margin:0;text-align:center;color:rgba(243,213,138,.7);font:12px system-ui,-apple-system,sans-serif}
 @media (prefers-reduced-motion:reduce){
-  body{opacity:1;animation:none}
+  body,body.leave{opacity:1;animation:none}
   .ring,.ring2,.orb::before,.mark,.bar::after,.dots i{animation:none}
   .splash-eye-animation,.splash-brand.has-gaze .splash-eye-animation{visibility:hidden}
   .rep{animation:none}
@@ -93,8 +95,17 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
     <svg class="ring ring2" viewBox="0 0 210 210" aria-hidden="true">
       <circle cx="105" cy="105" r="86" fill="none" stroke="#c9973a" stroke-width="1" stroke-linecap="round" stroke-dasharray="40 500"/>
     </svg>
-    <svg class="splash-brand" viewBox="0 0 1024 1024" aria-hidden="true">
+    <svg class="splash-brand" viewBox="62 62 900 788" aria-hidden="true">
       <defs>
+        <!-- The binary app icon keeps its square. Only this splash masks it away. -->
+        <path id="splash-pyramid-face" d="M512 88 L929 826 H84 Z"/>
+        <filter id="splash-pyramid-feather" x="-4%" y="-4%" width="108%" height="108%">
+          <feGaussianBlur stdDeviation="3"/>
+        </filter>
+        <mask id="splash-pyramid-mask" x="0" y="0" width="1024" height="1024" maskUnits="userSpaceOnUse">
+          <use href="#splash-pyramid-face" fill="white" filter="url(#splash-pyramid-feather)"/>
+          <use href="#splash-pyramid-face" fill="white"/>
+        </mask>
         <clipPath id="splash-eye-aperture">
           <path d="M288 558 Q509 360 735 558 Q512 711 288 558Z"/>
         </clipPath>
@@ -105,12 +116,16 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
           <stop offset="0" stop-color="#292017"/><stop offset="1" stop-color="#100c08"/>
         </radialGradient>
       </defs>
-      <image href="splash-pyramid.png" width="1024" height="1024"/>
+      <image href="splash-pyramid.png" width="1024" height="1024" mask="url(#splash-pyramid-mask)"/>
       <g class="splash-eye-animation" clip-path="url(#splash-eye-aperture)">
         <path d="M280 550Q509 348 745 550Q512 740 280 550Z" fill="url(#splash-eye-depth)"/>
         <g id="splash-iris">
           <circle cx="512" cy="539" r="103" fill="#130d07" stroke="#38271a" stroke-width="2"/>
           <image href="splash-pyramid.png" width="1024" height="1024" clip-path="url(#splash-iris-crop)"/>
+        </g>
+        <g id="splash-lid">
+          <path d="M242 103 H786 V520 Q512 335 242 520Z" fill="#17100a"/>
+          <path d="M242 520 Q512 335 786 520" fill="none" stroke="#57391c" stroke-width="2.5"/>
         </g>
       </g>
     </svg>
@@ -129,7 +144,10 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   var APP = 'https://vpn.insellers.su/?app=desktop&v=' + encodeURIComponent(window.__INS_V || '');
   var PROBE = 'https://vpn.insellers.su/app/desktop/latest.json';
   var st = document.getElementById('st'), sub = document.getElementById('sub');
-  var t0 = Date.now(), fails = 0, done = false, busy = false;
+  var t0 = Date.now(), fadesAt, fails = 0, done = false, busy = false, navigating = false;
+  var recovering = navigator.onLine === false;
+  var INTRO_MS = 2000, FADE_MS = 180;
+  var motion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
   // 30.09 (владелец: чёрное окно после 502 во время выкладки): режим «Переподключаемся…» - сюда приложение уводит окно, когда
   // страница не загрузилась или не отвечает. Повтор каждые 5 с. Сервер проверяет само приложение (server_ok: ответ 200 и «ok»);
   // прежняя проверка (запрос без чтения ответа) принимала 502 за «сервер жив».
@@ -152,22 +170,44 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
 
   function say(a, b) { if (st.textContent !== a) st.textContent = a; if (sub.textContent !== b) sub.textContent = b; }
 
+  function navigate() {
+    if (navigating) return;
+    if (fadesAt !== undefined) clearTimeout(fadesAt);
+    navigating = true;
+    location.replace(APP);
+  }
+
   function go() {
     if (done) return; done = true;
     say('Загружаем', '');
-    // The animation is decorative; never hold a ready application for it.
-    location.replace(APP);
+    // The server check starts immediately; only a normal, successful cold
+    // opening has the two-second reveal. Recoveries never wait for it.
+    if (RECON || recovering || (motion && motion.matches)) { navigate(); return; }
+    var reveal = function () {
+      document.body.classList.add('leave');
+      fadesAt = setTimeout(navigate, FADE_MS);
+    };
+    var remain = Math.max(0, INTRO_MS - (Date.now() - t0));
+    if (remain) fadesAt = setTimeout(reveal, remain);
+    else reveal();
   }
+
+  function motionChanged(e) {
+    if (e.matches && done) navigate();
+  }
+  if (motion && motion.addEventListener) motion.addEventListener('change', motionChanged);
+  else if (motion && motion.addListener) motion.addListener(motionChanged);
 
   function probe() {
     if (done || busy) return; busy = true;
     check()
       .then(function () { busy = false; go(); })
-      .catch(function () { busy = false; fails++; status(); setTimeout(probe, RECON ? 5000 : (fails < 5 ? 1500 : 3000)); });
+      .catch(function () { busy = false; recovering = true; fails++; status(); setTimeout(probe, RECON ? 5000 : (fails < 5 ? 1500 : 3000)); });
   }
 
   function status() {
     var off = navigator.onLine === false;
+    if (off) recovering = true;
     document.body.classList.toggle('off', off);
     if (off) say('Ждём интернет', 'Подключите Wi-Fi или раздачу с телефона — приложение откроется само');
     else if (RECON) say('Переподключаемся', 'Сервер обновляется или связь прервалась. Пробуем каждые 5 секунд - ничего нажимать не нужно');
@@ -198,7 +238,8 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
 <script>
 (function () {
   var iris = document.getElementById('splash-iris');
-  if (!iris || !iris.animate || !window.matchMedia) return;
+  var lid = document.getElementById('splash-lid');
+  if (!iris || !iris.animate || !lid || !lid.animate || !window.matchMedia) return;
   var motion = window.matchMedia('(prefers-reduced-motion: reduce)');
   if (motion.matches) return;
   var brand = iris.closest('.splash-brand');
@@ -212,7 +253,9 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   var second = (first + 1 + Math.floor(Math.random() * (directions.length - 1))) % directions.length;
   function pose(dx, dy) { return 'translate(' + dx + 'px,' + dy + 'px)'; }
   var a = directions[first], b = directions[second];
-  var duration = 1550 + Math.random() * 420;
+  var duration = 2000;
+  var firstBlink = 455 + Math.round(Math.random() * 115);
+  var blinkTimes = Math.random() < .46 ? [firstBlink, 1360 + Math.round(Math.random() * 120)] : [firstBlink];
   var anim = iris.animate([
     { offset: 0, transform: pose(a[0]*.78, a[1]*.78), easing: 'cubic-bezier(.12,.58,.23,1)' },
     { offset: .10, transform: pose(a[0], a[1]) },
@@ -222,10 +265,23 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
     { offset: .94, transform: pose(0, 0) },
     { offset: 1, transform: pose(0, 0) }
   ], { duration: duration, fill: 'both' });
+  var open = 'translateY(0px)', closed = 'translateY(211px)';
+  var frames = [{ offset: 0, transform: open }];
+  blinkTimes.forEach(function (blink) {
+    frames.push(
+      { offset: blink / duration, transform: open, easing: 'cubic-bezier(.42,0,.8,.42)' },
+      { offset: (blink + 61) / duration, transform: closed },
+      { offset: (blink + 85) / duration, transform: closed, easing: 'cubic-bezier(.12,.58,.23,1)' },
+      { offset: (blink + 187) / duration, transform: open }
+    );
+  });
+  frames.push({ offset: 1, transform: open });
+  var blinkAnim = lid.animate(frames, { duration: duration, fill: 'both' });
   brand.classList.add('has-gaze');
-  function stop() { anim.cancel(); brand.classList.remove('has-gaze'); }
-  anim.onfinish = stop;
-  if (motion.addEventListener) motion.addEventListener('change', function (e) { if (e.matches) stop(); });
+  function stop() { blinkAnim.cancel(); anim.cancel(); brand.classList.remove('has-gaze'); }
+  function motionChange(e) { if (e.matches) stop(); }
+  if (motion.addEventListener) motion.addEventListener('change', motionChange);
+  else if (motion.addListener) motion.addListener(motionChange);
   window.addEventListener('pagehide', stop, { once: true });
 })();
 </script>
