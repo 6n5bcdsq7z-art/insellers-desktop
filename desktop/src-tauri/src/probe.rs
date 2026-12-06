@@ -654,32 +654,42 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
 }
 
 
-pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String) {
+pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String) -> Result<(), &'static str> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    struct Round;
+    impl Drop for Round {
+        fn drop(&mut self) { RUNNING.store(false, Ordering::Release); }
+    }
+    if RUNNING.swap(true, Ordering::Acquire) { return Err("busy"); }
+    let _round = Round;
+
     // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
     let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
-    if token.is_empty() { skip("no_token"); return; }
-    if low_power() || battery_low() { skip("power"); return; }
-    if user_busy().await { skip("user_busy"); return; }
+    if token.is_empty() { skip("no_token"); return Err("no_token"); }
+    if low_power() || battery_low() { skip("power"); return Err("power"); }
+    if user_busy().await { skip("user_busy"); return Err("user_busy"); }
     let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return };
-    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return; } };
+        .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
+    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
     let base = sub.split('?').next().unwrap_or("").to_string();
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
     let plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1")).send().await {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        _ => { skip("no_plan"); return; }
+        _ => { skip("no_plan"); return Err("no_plan"); }
     };
     let vs = plan["variants"].as_array().cloned().unwrap_or_default();
-    if vs.is_empty() { skip("empty_plan"); return; }
+    if vs.is_empty() { skip("empty_plan"); return Err("empty_plan"); }
     let _ = std::fs::write(dir.join("vprobe_last"), crate::now_ms().to_string());
     let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
     let path = dir.join("probe-variants.json");
-    if std::fs::write(&path, plan["config"].to_string()).is_err() { skip("write_config"); return; }
+    if !crate::private_file::write_private(&path, &plan["config"].to_string()) { skip("write_config"); return Err("write_config"); }
     let ps = path.to_string_lossy().to_string();
     let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
         Ok(x) => x,
-        Err(e) => { skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return; }
+        Err(e) => { let _ = std::fs::remove_file(&path); skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return Err("spawn"); }
     };
     crate::tokio_sleep(2).await;
     let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
@@ -715,6 +725,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     crate::remote_log("probe.variants", json!({"ok": st == "200", "n": n, "passed": passed, "post": st}));
     // ---- Stage 6 (05.12): личные движки (naive/tuic/mieru/anytls/trusttunnel) - отдельный раунд после Xray-вариантов.
     // Sidecar-процессы заводятся на своих SOCKS-портах из плана; живое подключение (VpnState.child) не трогаем.
+    let mut uploaded = st == "200";
     let engs = plan["engines"].as_array().cloned().unwrap_or_default();
     if !engs.is_empty() {
         let eout = engines_round(app, dir, &engs, &plan["urls"]).await;
@@ -725,10 +736,11 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
                                 "version": env!("CARGO_PKG_VERSION"), "results": eout});
             let st_e = match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", &token)
                 .json(&ebody).send().await { Ok(r) => r.status().as_u16().to_string(), Err(e) => e.to_string().chars().take(100).collect() };
+            uploaded |= st_e == "200";
             crate::remote_log("probe.engines", json!({"ok": st_e == "200", "n": n_e, "passed": passed_e, "post": st_e}));
         }
     }
-
+    if uploaded { Ok(()) } else { Err("upload") }
 }
 
 // ---- «Не работает?» (01.10, владелец): воронка мимо туннеля по нажатию - InsellersNative.probeFunnel() -> событие ins:funnel ----

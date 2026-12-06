@@ -568,7 +568,9 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     // 29.09: проверка ЧЕРЕЗ туннель из ядра - ответ событием window "ins:probe" {{ok, ms, how}} и в window.__INS_PROBE
     probe: function () {{ inv("probe"); }},
     // 01.10: «Не работает?» - воронка мимо туннеля, ответ событием window "ins:funnel"
-    probeFunnel: function () {{ inv("probe_funnel"); }}
+    probeFunnel: function () {{ inv("probe_funnel"); }},
+    probeVariants: function () {{ inv("probe_variants"); }},
+    probeVariantsBackground: function () {{ inv("probe_variants_background"); }}
   }};
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).
   var send = function (cmd, args) {{
@@ -981,6 +983,18 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
             let d = crate::probe::funnel_now().await.to_string();
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:funnel',{{detail:{d}}}))"));
+            }
+        }
+        "probe_variants" | "probe_variants_background" => {
+            let Some(dir) = data_path("") else { return };
+            let result = if cmd == "probe_variants_background" && !crate::probe::variants_due(&dir) {
+                Err("cached")
+            } else {
+                crate::probe::run_variants(&app, &dir, load_token()).await
+            };
+            if let Some(w) = app.get_webview_window("main") {
+                let detail = serde_json::json!({"ok": result.is_ok(), "reason": result.err().unwrap_or("done")});
+                let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:protocol-probe',{{detail:{detail}}}))"));
             }
         }
         "set_access" => ACCESS_UNTIL.store(arg["ms"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
