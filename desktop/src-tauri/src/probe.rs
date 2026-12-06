@@ -480,10 +480,9 @@ pub fn due(dir: &std::path::Path) -> bool {
 }
 
 // ---- Часовой замер вариантов конфигурации (26.09 ночь, владелец) - как на Android (AppProbe.runVariants) ----
-// Сервер подписок отдаёт проверочную конфигурацию (?format=probe: 4 варианта «сервер|вид|режим|отпечаток|xmux|frag», каждый на
-// своём локальном HTTP-входе). Поднимаем ОТДЕЛЬНЫЙ Xray рядом с основным и меряем каждый вариант: первый запрос (рукопожатие),
-// второй (задержка), 128 КБ (скорость; обрыв после N КБ - признак ТСПУ). ~0.5 МБ за раунд, раз в every_h (1 ч).
-// Не мешаем человеку: не в энергосбережении, не на батарее < 30% (Мак), не пока он сам качает > 150 КБ/с - тогда позже.
+// Each independent Xray variant has a separate loopback HTTP inbound. Special
+// engines run beside it in isolated SOCKS sidecars. Background checks defer
+// during heavy traffic; manual checks use the smaller 32 KiB body.
 
 fn battery_low() -> bool {
     #[cfg(target_os = "macos")]
@@ -515,146 +514,196 @@ pub fn variants_due(dir: &std::path::Path) -> bool {
     last == 0 || now < last || now - last >= every * 3600_000
 }
 
-async fn get_via(port: u16, url: &str, max: usize, secs: u64, socks: bool) -> (u64, usize, String) {
+// Manual runs use the first-party 32 KiB completeness check; scheduled runs retain the
+// server's larger payload for quality sampling. Never infer expected bytes from a substring.
+#[derive(Clone, Copy)]
+struct VariantPlan {
+    payload: &'static str,
+    bytes: usize,
+    manual: bool,
+}
+impl VariantPlan {
+    fn new(urls: &Value, manual: bool) -> Self {
+        let (payload, bytes) = if manual {
+            // The server's small probe and the legacy fallback share this canonical endpoint.
+            const SMALL: &str = "https://vpn.insellers.su/probe/32k";
+            (SMALL, 32768)
+        } else {
+            match urls["big"].as_str() {
+                Some("https://vpn.insellers.su/probe/32k") => ("https://vpn.insellers.su/probe/32k", 32768),
+                Some("https://vpn.insellers.su/probe/64k") => ("https://vpn.insellers.su/probe/64k", 65536),
+                Some("https://vpn.insellers.su/probe/256k") => ("https://vpn.insellers.su/probe/256k", 262144),
+                _ => ("https://vpn.insellers.su/probe/128k", 131072),
+            }
+        };
+        Self { payload, bytes, manual }
+    }
+}
+
+const VARIANT_LATENCY: &str = "https://vpn.insellers.su/probe/204";
+const VARIANT_WORKERS: usize = 8;
+const ENGINE_WORKERS: usize = 2;
+
+#[cfg(test)]
+#[path = "../../tests/probe_variants_regression.rs"]
+mod probe_variants_regression;
+
+struct Sample {
+    ms: u64,
+    got: usize,
+    error: Option<String>,
+    class: &'static str,
+}
+impl Sample {
+    fn fail(t0: Instant, got: usize, class: &'static str, error: impl Into<String>) -> Self {
+        Self { ms: (t0.elapsed().as_millis() as u64).max(1), got, class, error: Some(error.into()) }
+    }
+}
+
+async fn exact_response(c: &reqwest::Client, url: &str, want: usize, timeout: Duration) -> Sample {
     let t0 = Instant::now();
-    let scheme = if socks { "socks5h" } else { "http" };
-    let c = match reqwest::Client::builder().proxy(match reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) { Ok(p) => p, Err(e) => return (0, 0, e.to_string()) })
-        .user_agent(format!("InsellersVPN/desktop-{} netcheck", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(secs)).build() { Ok(c) => c, Err(e) => return (0, 0, e.to_string()) };
+    let mut r = match c.get(url).header("Accept-Encoding", "identity").timeout(timeout).send().await {
+        Ok(r) => r,
+        Err(e) => return Sample::fail(t0, 0, if e.is_timeout() { "TIMEOUT" } else { "PROTOCOL_ERROR" },
+            e.to_string().chars().take(120).collect::<String>()),
+    };
+    let expected = if want == 0 { 204 } else { 200 };
+    if r.status().as_u16() != expected {
+        return Sample::fail(t0, 0, "HTTP_STATUS", format!("HTTP {} (ожидался {})", r.status().as_u16(), expected));
+    }
     let mut got = 0usize;
-    let err = match c.get(url).send().await {
-        Ok(mut r) => {
-            let st = r.status();
-            if !st.is_success() {
-                format!("http {}", st.as_u16())
-            } else {
-                loop {
-                    match r.chunk().await {
-                        Ok(Some(b)) => { got += b.len(); if got >= max { break String::new(); } }
-                        Ok(None) => break String::new(),
-                        Err(e) => break e.to_string().chars().take(120).collect(),
-                    }
+    loop {
+        match r.chunk().await {
+            Ok(Some(b)) => {
+                got = got.saturating_add(b.len());
+                if got > want {
+                    return Sample::fail(t0, got, "PAYLOAD_SIZE", "ответ длиннее ожидаемого");
                 }
             }
+            Ok(None) if got == want => return Sample { ms: (t0.elapsed().as_millis() as u64).max(1), got, error: None, class: "NONE" },
+            Ok(None) => return Sample::fail(t0, got, "SHORT_READ", format!("получено {got} из {want} байт")),
+            Err(e) => return Sample::fail(t0, got, if e.is_timeout() { "TIMEOUT" } else if e.is_body() || e.is_decode() { "SHORT_READ" } else { "PROTOCOL_ERROR" },
+                e.to_string().chars().take(120).collect::<String>()),
         }
-        Err(e) => e.to_string().chars().take(120).collect(),
-    };
-    (t0.elapsed().as_millis() as u64, got, err)
-}
-
-
-// ---- Stage 6 (05.12): личные движки (naive/tuic/mieru/anytls/trusttunnel) - изолированный замер мимо туннеля.
-// Каждый движок поднимается отдельным sidecar-процессом со своим SOCKS-портом из плана (VpnState.child живого
-// подключения не трогаем - процесс хранится локально и всегда гасится), рукопожатие 204 байта + 64 КБ через
-// его SOCKS; весь раунд - не более 90 с, результаты - в /api/app/variant-probe (как Xray-варианты).
-fn engine_fail(id: &str, err: &str, cls: &str) -> Value {
-    json!({"id": id, "ok": false, "err": err, "want_bytes": 65536, "bytes": 0, "failure_class": cls})
-}
-
-async fn engines_round(app: &tauri::AppHandle, dir: &std::path::Path, engines: &[Value], urls: &Value) -> Vec<Value> {
-    let mut out = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    for item in engines {
-        if Instant::now() >= deadline { break; }
-        let id = item["id"].as_str().unwrap_or("").to_string();
-        if id.is_empty() { continue; }
-        let Some(kind) = item["kind"].as_str() else { out.push(engine_fail(&id, "нет kind", "config")); continue; };
-        let Some(port) = item["port"].as_u64().filter(|p| (1024..=65000).contains(p)).map(|p| p as u16) else {
-            out.push(engine_fail(&id, "нет порта движка", "config")); continue;
-        };
-        let Some(profile) = item.get("profile").filter(|p| p.is_object()) else {
-            out.push(engine_fail(&id, "нет профиля движка", "config")); continue;
-        };
-        if !crate::naive::available_protocol(kind) {
-            out.push(engine_fail(&id, "движок не установлен в этой сборке", "engine_missing")); continue;
-        }
-        let cfg = match crate::naive::engine(profile, port, crate::now_ms()) {
-            Ok(c) => c,
-            Err(e) => { out.push(engine_fail(&id, &e, "config")); continue; }
-        };
-        let settings = cfg.as_str().map(str::to_owned).unwrap_or_else(|| cfg.to_string());
-        let path = dir.join("probe-engine.json");
-        if !crate::private_file::write_private(&path, &settings) {
-            out.push(engine_fail(&id, "не удалось сохранить настройки", "config")); continue;
-        }
-        out.push(engine_one(app, &id, kind, port, &path, urls).await);
-        let _ = std::fs::remove_file(&path);
     }
-    out
 }
 
-async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, path: &std::path::Path, urls: &Value) -> Value {
+// None means no actual protocol request was possible; do not persist a false failure.
+async fn measure_variant(id: &str, port: u16, socks: bool, plan: VariantPlan, deadline: Instant) -> Option<Value> {
+    let scheme = if socks { "socks5h" } else { "http" };
+    let proxy = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")).ok()?;
+    let client = reqwest::Client::builder().proxy(proxy).redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("InsellersVPN/desktop-{} netcheck", env!("CARGO_PKG_VERSION")))
+        .pool_max_idle_per_host(1).build().ok()?;
+    let phase_budget = |secs| {
+        let span = Duration::from_secs(secs);
+        (deadline.saturating_duration_since(Instant::now()) >= span).then_some(span)
+    };
+    let hs_limit = phase_budget(if plan.manual { 3 } else { 8 })?;
+    let mut hs = exact_response(&client, VARIANT_LATENCY, 0, hs_limit).await;
+    // A cold handshake can exceed a fast deadline. Retry only an actual timeout,
+    // with an independent, bounded budget; never turn a received error into success.
+    if plan.manual && hs.class == "TIMEOUT" {
+        if let Some(retry) = phase_budget(5) {
+            hs = exact_response(&client, VARIANT_LATENCY, 0, retry).await;
+        } else { return None; }
+    }
+    if let Some(err) = hs.error {
+        return Some(json!({"id": id, "ok": false, "err": err, "hs_ms": hs.ms, "failure_class": hs.class}));
+    }
+    let rtt = if plan.manual { hs.ms } else {
+        let ping_limit = phase_budget(6)?;
+        let ping = exact_response(&client, VARIANT_LATENCY, 0, ping_limit).await;
+        if let Some(err) = ping.error {
+            return Some(json!({"id": id, "ok": false, "err": err, "hs_ms": hs.ms, "failure_class": ping.class}));
+        }
+        ping.ms
+    };
+    let payload_limit = phase_budget(if plan.manual { 5 } else { 15 })?;
+    let data = exact_response(&client, plan.payload, plan.bytes, payload_limit).await;
+    let mut r = json!({"id": id, "ok": data.error.is_none(), "hs_ms": hs.ms, "rtt_ms": rtt, "ms": data.ms,
+                       "kb": ((data.got as f64) / 102.4).round() / 10.0, "bytes": data.got, "want_bytes": plan.bytes,
+                       "failure_class": data.class});
+    if data.got > 0 { r["kbps"] = json!(data.got as f64 * 8.0 / data.ms as f64); }
+    if let Some(err) = data.error { r["err"] = json!(err); }
+    Some(r)
+}
+
+#[derive(Default)]
+struct SidecarGuard {
+    child: Option<tauri_plugin_shell::process::CommandChild>,
+    config: std::path::PathBuf,
+}
+impl Drop for SidecarGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() { let _ = child.kill(); }
+        let _ = std::fs::remove_file(&self.config);
+    }
+}
+
+fn probe_port(entry: &Value) -> Option<u16> {
+    entry["port"].as_u64().filter(|p| (1024..=65000).contains(p)).map(|p| p as u16)
+}
+fn probe_id(entry: &Value) -> Option<&str> {
+    entry["id"].as_str().filter(|id| id.len() <= 80 && id.bytes().filter(|b| *b == b'|').count() == 5)
+}
+fn loopback_free(port: u16) -> bool {
+    std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_ok()
+}
+async fn wait_local(port: u16, deadline: Instant, exited: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    while Instant::now() < deadline && !exited.load(Ordering::Acquire) {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_ok() {
+            return !exited.load(Ordering::Acquire);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    false
+}
+
+async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Value, plan: VariantPlan, deadline: Instant) -> Option<Value> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
-    let bin = crate::naive::binary_name(kind);
-    let ps = path.to_string_lossy().to_string();
-    let parent = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let mut cmd = match app.shell().sidecar(bin).map(|c| c.env("XRAY_LOCATION_ASSET", parent)) {
-        Ok(c) => c,
-        Err(e) => return engine_fail(id, &e.to_string().chars().take(100).collect::<String>(), "engine_exit"),
+    let id = probe_id(item)?;
+    let port = probe_port(item)?;
+    let kind = item["kind"].as_str()?;
+    let profile = item.get("profile").filter(|p| p.is_object())?;
+    if !crate::naive::available_protocol(kind) || !loopback_free(port) || Instant::now() >= deadline { return None; }
+    let cfg = crate::naive::engine(profile, port, crate::now_ms()).ok()?;
+    let settings = cfg.as_str().map(str::to_owned).unwrap_or_else(|| cfg.to_string());
+    let path = dir.join(format!("probe-engine-{port}.json"));
+    if !crate::private_file::write_private(&path, &settings) { return None; }
+    let mut guard = SidecarGuard { child: None, config: path };
+    let ps = guard.config.to_string_lossy().to_string();
+    let mut cmd = app.shell().sidecar(crate::naive::binary_name(kind)).ok()?
+        .env("XRAY_LOCATION_ASSET", dir.to_string_lossy().to_string());
+    if kind == "mieru" { cmd = cmd.env("MIERU_CONFIG_JSON_FILE", ps.clone()); }
+    let args = match kind {
+        "trusttunnel" => vec!["-c".to_owned(), ps],
+        "tuic" | "anytls" => vec!["run".to_owned(), "-c".to_owned(), ps],
+        "mieru" => vec!["run".to_owned()],
+        _ => vec![ps],
     };
-    cmd = match kind {
-        "mieru" => cmd.env("MIERU_CONFIG_JSON_FILE", ps.clone()),
-        _ => cmd,
-    };
-    let run_args: Vec<String> = match kind {
-        "trusttunnel" => vec!["-c".to_string(), ps.clone()],
-        "tuic" | "anytls" => vec!["run".to_string(), "-c".to_string(), ps.clone()],
-        "mieru" => vec!["run".to_string()],
-        _ => vec![ps.clone()],
-    };
-    let (rx, child) = match cmd.args(run_args).spawn() {
-        Ok(x) => x,
-        Err(e) => return engine_fail(id, &e.to_string().chars().take(100).collect::<String>(), "engine_exit"),
-    };
-    // смерть процесса останавливает ожидание SOCKS-порта раньше таймаута
-    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut rx, child) = cmd.args(args).spawn().ok()?;
+    guard.child = Some(child);
+    let exited = Arc::new(AtomicBool::new(false));
     let flag = exited.clone();
     tauri::async_runtime::spawn(async move {
-        let mut rx = rx;
-        while rx.recv().await.is_some() {}
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
-    let sock_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let flag = exited.clone();
-    let up = tauri::async_runtime::spawn_blocking(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && !flag.load(std::sync::atomic::Ordering::SeqCst) {
-            if std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(500)).is_ok() { return true; }
-            std::thread::sleep(Duration::from_millis(150));
+        while let Some(event) = rx.recv().await {
+            if matches!(event, tauri_plugin_shell::process::CommandEvent::Terminated(_)) { break; }
         }
-        false
-    }).await.unwrap_or(false);
-    if !up {
-        let _ = child.kill();
-        return engine_fail(id, "SOCKS движка не поднялся", "socks_timeout");
-    }
-    let lat = urls["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
-    let big = urls["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
-    let want = 65536usize;
-    let (hs, _, e1) = get_via(port, &lat, 1024, 10, true).await;
-    if !e1.is_empty() {
-        let cls = fclass("tls", &e1);
-        let _ = child.kill();
-        return json!({"id": id, "kind": kind, "ok": false, "err": e1, "hs_ms": hs, "bytes": 0, "want_bytes": want,
-                      "failure_class": cls});
-    }
-    let (ms, got, e2) = get_via(port, &big, want, 15, true).await;
-    let _ = child.kill();
-    let ok = e2.is_empty() && got >= want;
-    let mut r = json!({"id": id, "kind": kind, "ok": ok, "hs_ms": hs, "ms": ms,
-                       "kb": ((got as f64) / 102.4).round() / 10.0, "bytes": got, "want_bytes": want});
-    if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
-    if ok {
-        r["failure_class"] = json!("NONE");
-    } else {
-        r["failure_class"] = json!(if e2.is_empty() { "SHORT_READ" } else { fclass("tls", &e2) });
-        r["err"] = json!(if e2.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e2 });
-    }
-    r
+        flag.store(true, Ordering::Release);
+    });
+    let ready_by = deadline.min(Instant::now() + Duration::from_secs(if plan.manual { 5 } else { 12 }));
+    if !wait_local(port, ready_by, &exited).await { return None; }
+    let measured = measure_variant(id, port, true, plan, deadline).await;
+    if exited.load(Ordering::Acquire) { return None; }
+    measured
 }
 
-
-pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String) -> Result<(), &'static str> {
+pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
+    use std::collections::{BTreeSet, BTreeMap};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
 
@@ -663,85 +712,121 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     impl Drop for Round {
         fn drop(&mut self) { RUNNING.store(false, Ordering::Release); }
     }
-    if RUNNING.swap(true, Ordering::Acquire) { return Err("busy"); }
+    if RUNNING.swap(true, Ordering::AcqRel) { return Err("busy"); }
     let _round = Round;
-
-    // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
     let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
     if token.is_empty() { skip("no_token"); return Err("no_token"); }
-    // Protocol checks run on battery and in Low Power Mode. Other telemetry
-    // keeps its own power policy; active traffic and overlapping checks still gate this round.
-    if user_busy().await { skip("user_busy"); return Err("user_busy"); }
-    let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
-    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
-    let base = sub.split('?').next().unwrap_or("").to_string();
+    if !manual && user_busy().await { skip("user_busy"); return Err("user_busy"); }
+    let direct = reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(if manual { 7 } else { 15 })).build().map_err(|_| "client")?;
+    let sub = crate::vpn::sub_url(&direct, &token).await.map_err(|_| { skip("no_sub"); "no_sub" })?;
+    let base = sub.split('?').next().unwrap_or("");
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
-    let plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1")).send().await {
+    let flavor = if manual { "&fast=1" } else { "" };
+    let plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1{flavor}")).send().await {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
         _ => { skip("no_plan"); return Err("no_plan"); }
     };
-    let vs = plan["variants"].as_array().cloned().unwrap_or_default();
-    if vs.is_empty() { skip("empty_plan"); return Err("empty_plan"); }
-    let _ = std::fs::write(dir.join("vprobe_last"), crate::now_ms().to_string());
-    let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
-    let path = dir.join("probe-variants.json");
-    if !crate::private_file::write_private(&path, &plan["config"].to_string()) { skip("write_config"); return Err("write_config"); }
-    let ps = path.to_string_lossy().to_string();
-    let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
-        Ok(x) => x,
-        Err(e) => { let _ = std::fs::remove_file(&path); skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return Err("spawn"); }
-    };
-    crate::tokio_sleep(2).await;
-    let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
-    let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
-    let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
-    let mut out = Vec::new();
-    for v in vs {
-        let id = v["id"].as_str().unwrap_or("").to_string();
-        let p = v["port"].as_u64().unwrap_or(0) as u16;
-        let (hs, _, e1) = get_via(p, &lat, 1024, 10, false).await;
-        if !e1.is_empty() { out.push(json!({"id": id, "ok": false, "err": e1, "hs_ms": hs})); continue; }
-        let (rtt, _, e2) = get_via(p, &lat, 1024, 10, false).await;
-        if !e2.is_empty() {
-            out.push(json!({"id": id, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
-            continue;
-        }
-        let (ms, got, e3) = get_via(p, &big, want, 15, false).await;
-        let ok = e3.is_empty() && got >= want;
-        let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "kb": ((got as f64) / 102.4).round() / 10.0});
-        if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
-        if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
-        out.push(r);
+    let empty = Vec::new();
+    let vs = plan["variants"].as_array().unwrap_or(&empty);
+    let engs = plan["engines"].as_array().unwrap_or(&empty);
+    if vs.is_empty() && engs.is_empty() { skip("empty_plan"); return Err("empty_plan"); }
+    let variant_plan = VariantPlan::new(&plan["urls"], manual);
+    let deadline = Instant::now() + Duration::from_secs(if manual { 23 } else { 62 });
+
+    // A duplicated or occupied port is not a result; never send a legacy route's
+    // probe through another sidecar or the user's live local proxy.
+    let mut counted_ports = BTreeMap::new();
+    for p in vs.iter().chain(engs).filter_map(probe_port) {
+        *counted_ports.entry(p).or_insert(0usize) += 1;
     }
-    let _ = child.kill();
-    drop(rx);
-    let _ = std::fs::remove_file(&path);
+    let mut known_ids = BTreeSet::new();
+    let rows = |entries: &[Value], known_ids: &mut BTreeSet<String>| -> Vec<Value> {
+        entries.iter().filter(|v| {
+            let Some(p) = probe_port(v) else { return false; };
+            let Some(id) = probe_id(v) else { return false; };
+            counted_ports.get(&p) == Some(&1) && known_ids.insert(id.to_owned())
+        }).cloned().collect()
+    };
+    let vrows = rows(vs, &mut known_ids);
+    let erows = rows(engs, &mut known_ids);
+    let requested = vs.len() + engs.len();
+
+    let mut xray = SidecarGuard { child: None, config: dir.join("probe-variants.json") };
+    let x_exited = Arc::new(AtomicBool::new(false));
+    // The full Xray config binds every advertised inbound in one process. If
+    // any bind is already in use, don't trust a socket accepting on that port.
+    let config_ports = plan["config"]["inbounds"].as_array().into_iter().flatten().map(|inbound| {
+        if inbound["listen"].as_str() == Some("127.0.0.1") && inbound["protocol"].as_str() == Some("http") {
+            probe_port(inbound)
+        } else { None }
+    }).collect::<Option<Vec<_>>>();
+    if !vrows.is_empty() && config_ports.as_ref().is_some_and(|ports| {
+        !ports.is_empty() && ports.iter().copied().all(loopback_free) &&
+            vrows.iter().filter_map(probe_port).all(|p| ports.contains(&p)) &&
+            !erows.iter().filter_map(probe_port).any(|p| ports.contains(&p))
+    }) && crate::private_file::write_private(&xray.config, &plan["config"].to_string()) {
+        let path = xray.config.to_string_lossy().to_string();
+        if let Ok((mut rx, child)) = app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", path.as_str()]).spawn()) {
+            xray.child = Some(child);
+            let flag = x_exited.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    if matches!(event, tauri_plugin_shell::process::CommandEvent::Terminated(_)) { break; }
+                }
+                flag.store(true, Ordering::Release);
+            });
+        }
+    }
+    let can_xray = xray.child.is_some();
+    let ready_by = deadline.min(Instant::now() + Duration::from_secs(if manual { 4 } else { 10 }));
+    let variant_worker = |slot: usize| {
+        let vrows = &vrows;
+        let x_exited = &x_exited;
+        async move {
+            let mut measured = Vec::new();
+            if !can_xray { return measured; }
+            for item in vrows.iter().skip(slot).step_by(VARIANT_WORKERS) {
+                if Instant::now() >= deadline || x_exited.load(Ordering::Acquire) { break; }
+                let (Some(p), Some(id)) = (probe_port(item), probe_id(item)) else { continue; };
+                if !wait_local(p, ready_by.max(Instant::now() + Duration::from_millis(100)).min(deadline), x_exited).await { continue; }
+                let value = measure_variant(id, p, false, variant_plan, deadline).await;
+                if !x_exited.load(Ordering::Acquire) { measured.extend(value); }
+            }
+            measured
+        }
+    };
+    let engine_worker = |slot: usize| {
+        let erows = &erows;
+        async move {
+            let mut measured = Vec::new();
+            for item in erows.iter().skip(slot).step_by(ENGINE_WORKERS) {
+                if Instant::now() >= deadline { break; }
+                measured.extend(engine_probe(app, dir, item, variant_plan, deadline).await);
+            }
+            measured
+        }
+    };
+    let (a,b,c,d,e,f,g,h,i,j) = tokio::join!(variant_worker(0), variant_worker(1), variant_worker(2), variant_worker(3),
+        variant_worker(4), variant_worker(5), variant_worker(6), variant_worker(7), engine_worker(0), engine_worker(1));
+    drop(xray);
+    let out: Vec<Value> = [a,b,c,d,e,f,g,h,i,j].into_iter().flatten().collect();
     let n = out.len();
-    let passed = out.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
+    let passed = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).count();
+    if n == 0 { skip("no_measurement"); return Err("no_measurement"); }
     let body = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
                       "version": env!("CARGO_PKG_VERSION"), "results": out});
-    let st = match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", &token)
-        .json(&body).send().await { Ok(r) => r.status().as_u16().to_string(), Err(e) => e.to_string().chars().take(100).collect() };
-    crate::remote_log("probe.variants", json!({"ok": st == "200", "n": n, "passed": passed, "post": st}));
-    // ---- Stage 6 (05.12): личные движки (naive/tuic/mieru/anytls/trusttunnel) - отдельный раунд после Xray-вариантов.
-    // Sidecar-процессы заводятся на своих SOCKS-портах из плана; живое подключение (VpnState.child) не трогаем.
-    let mut uploaded = st == "200";
-    let engs = plan["engines"].as_array().cloned().unwrap_or_default();
-    if !engs.is_empty() {
-        let eout = engines_round(app, dir, &engs, &plan["urls"]).await;
-        if !eout.is_empty() {
-            let n_e = eout.len();
-            let passed_e = eout.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
-            let ebody = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
-                                "version": env!("CARGO_PKG_VERSION"), "results": eout});
-            let st_e = match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", &token)
-                .json(&ebody).send().await { Ok(r) => r.status().as_u16().to_string(), Err(e) => e.to_string().chars().take(100).collect() };
-            uploaded |= st_e == "200";
-            crate::remote_log("probe.engines", json!({"ok": st_e == "200", "n": n_e, "passed": passed_e, "post": st_e}));
-        }
+    let saved = match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", &token)
+        .json(&body).send().await { Ok(r) if r.status().is_success() => r.json::<Value>().await.ok()
+            .and_then(|r| r["saved"].as_u64()).unwrap_or_default() as usize, _ => 0 };
+    crate::remote_log("probe.variants", json!({"ok": saved == n, "manual": manual, "n": n, "passed": passed,
+        "saved": saved, "unmeasured": requested.saturating_sub(n)}));
+    if saved == 0 { return Err("upload"); }
+    if !manual || n == requested {
+        let _ = std::fs::write(dir.join("vprobe_last"), crate::now_ms().to_string());
+        let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
     }
-    if uploaded { Ok(()) } else { Err("upload") }
+    if saved == n && n == requested { Ok(()) } else { Err("partial") }
 }
 
 // ---- «Не работает?» (01.10, владелец): воронка мимо туннеля по нажатию - InsellersNative.probeFunnel() -> событие ins:funnel ----

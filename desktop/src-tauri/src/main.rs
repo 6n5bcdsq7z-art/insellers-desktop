@@ -990,7 +990,7 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
             let result = if cmd == "probe_variants_background" && !crate::probe::variants_due(&dir) {
                 Err("cached")
             } else {
-                crate::probe::run_variants(&app, &dir, load_token()).await
+                crate::probe::run_variants(&app, &dir, load_token(), cmd == "probe_variants").await
             };
             if let Some(w) = app.get_webview_window("main") {
                 let detail = serde_json::json!({"ok": result.is_ok(), "reason": result.err().unwrap_or("done")});
