@@ -126,10 +126,10 @@ async fn main(){
  let (ok,_,elapsed,_)=traffic_probe::check_routed_urls(32768,Duration::from_millis(500),&[&url]).await;
  assert!(!ok&&elapsed<1500,"routed response deadline must be bounded");
  println!("7 system-route payload/fallback/deadline cases PASS (not an OS TUN test)");
- for status in [401,403,404,500,502] {let p=mock(status,262144,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/128k",131072,2).await;assert_eq!(n,0,"error body must not count");assert_eq!(e,format!("http {status}"));println!("PASS large HTTP {status} rejected before byte limit");}
- for (status,size,max) in [(204,0,1024),(200,131072,131072),(200,2048,1024)] {let p=mock(status,size,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/test",max,2).await;assert!(e.is_empty(),"{e}");assert!(n>=max||status==204);println!("PASS valid {status} {size} bytes");}
- let p=mock(200,64,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/128k",131072,2).await;assert!(e.is_empty()&&n<131072);println!("PASS short payload retains size for caller rejection");
- let p=mock(200,0,true).await;let (ms,n,e)=get_via(p,"http://probe.invalid/204",1024,1).await;assert!(ms<2500&&n==0&&!e.is_empty());println!("PASS timeout bounded");
+ for status in [401,403,404,500,502] {let p=mock(status,262144,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/128k",131072,2,false).await;assert_eq!(n,0,"error body must not count");assert_eq!(e,format!("http {status}"));println!("PASS large HTTP {status} rejected before byte limit");}
+ for (status,size,max) in [(204,0,1024),(200,131072,131072),(200,2048,1024)] {let p=mock(status,size,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/test",max,2,false).await;assert!(e.is_empty(),"{e}");assert!(n>=max||status==204);println!("PASS valid {status} {size} bytes");}
+ let p=mock(200,64,false).await;let (_,n,e)=get_via(p,"http://probe.invalid/128k",131072,2,false).await;assert!(e.is_empty()&&n<131072);println!("PASS short payload retains size for caller rejection");
+ let p=mock(200,0,true).await;let (ms,n,e)=get_via(p,"http://probe.invalid/204",1024,1,false).await;assert!(ms<2500&&n==0&&!e.is_empty());println!("PASS timeout bounded");
  for (name,responses,ok) in [
  ("successful three-stage variant",vec![(204,0),(204,0),(200,131072)],true),
  ("first handshake HTTP error",vec![(500,2048)],false),
