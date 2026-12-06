@@ -662,7 +662,8 @@ async fn wait_local(port: u16, deadline: Instant, exited: &std::sync::atomic::At
     false
 }
 
-async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Value, plan: VariantPlan, deadline: Instant) -> Option<Value> {
+async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Value, plan: VariantPlan, deadline: Instant,
+                      site_round: Option<&SiteRound>) -> Option<Value> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
     let id = probe_id(item)?;
@@ -699,10 +700,183 @@ async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Valu
     if !wait_local(port, ready_by, &exited).await { return None; }
     let measured = measure_variant(id, port, true, plan, deadline).await;
     if exited.load(Ordering::Acquire) { return None; }
+    if measured.as_ref().is_some_and(|r| r["ok"].as_bool() == Some(true)) {
+        if let Some(sites) = site_round { sites.route(id, port, true).await; }
+    }
     measured
 }
 
+// Optional, explicitly requested website HTML checks. The measured samples
+// never go to the server or to the normal background probe pipeline.
+const SITE_REQUESTS_IN_FLIGHT: usize = 4;
+const SITE_ROUTES_PER_ROUND: usize = 20;
+const SITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const SITE_ROUND_BUDGET: Duration = Duration::from_secs(32);
+
+#[cfg(test)]
+#[path = "../../tests/probe_sites_regression.rs"]
+mod probe_sites_regression;
+
+#[derive(Clone, Copy)]
+enum CheckedSite { Telegram, Youtube }
+impl CheckedSite {
+    fn name(self) -> &'static str {
+        match self { Self::Telegram => "telegram", Self::Youtube => "youtube" }
+    }
+    fn target(self) -> (&'static str, usize) {
+        match self {
+            Self::Telegram => ("https://web.telegram.org/", 2048),
+            Self::Youtube => ("https://www.youtube.com/", 4096),
+        }
+    }
+}
+
+struct SiteResult { status: &'static str, code: Option<u16>, prefix_bytes: usize }
+impl SiteResult {
+    fn skipped() -> Self { Self { status: "not_measured", code: None, prefix_bytes: 0 } }
+    fn event(self, id: &str, site: CheckedSite) -> Value {
+        let mut r = json!({"variantId": id, "site": site.name(), "status": self.status});
+        if let Some(code) = self.code { r["httpStatus"] = json!(code); }
+        if self.prefix_bytes != 0 { r["prefixBytes"] = json!(self.prefix_bytes); }
+        r
+    }
+}
+
+fn site_transport_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() { return "timeout"; }
+    use std::error::Error;
+    let mut why = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        why.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    let lower = why.to_ascii_lowercase();
+    if lower.contains("tls") || lower.contains("certificate") { "tls_failed" } else { "not_measured" }
+}
+
+fn site_prefix_ok(prefix: &[u8]) -> bool {
+    let snippet = String::from_utf8_lossy(prefix);
+    let s = snippet.trim_start_matches('\u{feff}').to_ascii_lowercase();
+    if let Some(title) = s.split_once("<title>").map(|(_, rest)| rest.split("</title>").next().unwrap_or(rest)) {
+        if ["captcha", "verify you are human", "before you continue", "access denied", "just a moment", "request blocked"]
+            .iter().any(|marker| title.contains(marker)) {
+            return false;
+        }
+    }
+    ["<!doctype html", "<html", "<head", "<body"].iter().any(|marker| s.contains(marker))
+}
+
+async fn get_site_prefix(client: &reqwest::Client, url: &str, limit: usize, timeout: Duration) -> SiteResult {
+    let mut r = match client.get(url)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .header("Accept-Encoding", "identity")
+        .header("Range", format!("bytes=0-{}", limit - 1))
+        .header("Connection", "close")
+        .timeout(timeout).send().await {
+            Ok(r) => r,
+            Err(e) => return SiteResult { status: site_transport_error(&e), code: None, prefix_bytes: 0 },
+        };
+    let code = r.status().as_u16();
+    let result = |status, prefix_bytes| SiteResult { status, code: Some(code), prefix_bytes };
+    match code {
+        300..=399 => return result("redirect", 0),
+        401 | 403 | 429 | 451 => return result("site_denied", 0),
+        200 | 206 => (),
+        _ => return result("other_http", 0),
+    }
+    let html = r.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next()).map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("text/html") || v.eq_ignore_ascii_case("application/xhtml+xml"));
+    let from_start = code != 206 || r.headers().get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("bytes 0-"));
+    if !html || !from_start { return result("other_http", 0); }
+
+    let mut prefix = Vec::with_capacity(limit);
+    // Some sites ignore Range; keep only the fixed prefix and drop the
+    // response immediately, without requesting assets, subresources or video.
+    while prefix.len() < limit {
+        match r.chunk().await {
+            Ok(Some(chunk)) => prefix.extend_from_slice(&chunk[..chunk.len().min(limit - prefix.len())]),
+            Ok(None) => break,
+            Err(e) if e.is_timeout() => return result("timeout", prefix.len()),
+            Err(_) => return result("other_http", prefix.len()),
+        }
+    }
+    result(if site_prefix_ok(&prefix) { "page_response" } else { "other_http" }, prefix.len())
+}
+
+struct SiteRound {
+    until: Instant,
+    permits: std::sync::atomic::AtomicUsize,
+    routes: std::sync::atomic::AtomicUsize,
+    results: std::sync::Mutex<Vec<Value>>,
+}
+struct SitePermit<'a>(&'a std::sync::atomic::AtomicUsize);
+impl Drop for SitePermit<'_> {
+    fn drop(&mut self) { self.0.fetch_add(1, std::sync::atomic::Ordering::Release); }
+}
+impl SiteRound {
+    fn new() -> Self {
+        Self {
+            until: Instant::now() + SITE_ROUND_BUDGET,
+            permits: std::sync::atomic::AtomicUsize::new(SITE_REQUESTS_IN_FLIGHT),
+            routes: std::sync::atomic::AtomicUsize::new(0),
+            results: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    async fn one(&self, port: u16, socks: bool, site: CheckedSite) -> SiteResult {
+        use std::sync::atomic::Ordering;
+        let _permit = loop {
+            if self.until.saturating_duration_since(Instant::now()) < SITE_REQUEST_TIMEOUT { return SiteResult::skipped(); }
+            if self.permits.fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| free.checked_sub(1)).is_ok() {
+                break SitePermit(&self.permits);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        let scheme = if socks { "socks5h" } else { "http" };
+        let Ok(proxy) = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) else { return SiteResult::skipped(); };
+        let Ok(client) = reqwest::Client::builder().proxy(proxy).redirect(reqwest::redirect::Policy::none())
+            .user_agent("InsellersVPN-SiteCheck/1").build() else { return SiteResult::skipped(); };
+        let (url, limit) = site.target();
+        get_site_prefix(&client, url, limit, SITE_REQUEST_TIMEOUT).await
+    }
+    async fn route(&self, id: &str, port: u16, socks: bool) {
+        use std::sync::atomic::Ordering;
+        if self.routes.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < SITE_ROUTES_PER_ROUND).then_some(n + 1)
+        }).is_err() { return; }
+        let (a, b) = tokio::join!(self.one(port, socks, CheckedSite::Telegram), self.one(port, socks, CheckedSite::Youtube));
+        if let Ok(mut results) = self.results.lock() {
+            results.push(a.event(id, CheckedSite::Telegram));
+            results.push(b.event(id, CheckedSite::Youtube));
+        }
+    }
+    fn take(&self) -> Vec<Value> {
+        self.results.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default()
+    }
+}
+
+pub async fn run_variant_sites(app: &tauri::AppHandle, dir: &std::path::Path, token: String) -> Value {
+    // Separate opt-in only. This avoids repeated GET bursts when the button
+    // is clicked repeatedly; ordinary first-party checking is unaffected.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::now_ms();
+    if LAST.fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+        (last == 0 || now < last || now - last >= 60_000).then_some(now)
+    }).is_err() { return json!({"reason": "cooldown", "results": []}); }
+    let site_round = SiteRound::new();
+    let result = run_variant_round(app, dir, token, true, Some(&site_round)).await;
+    json!({"reason": result.err().unwrap_or("done"), "results": site_round.take()})
+}
+
 pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
+    run_variant_round(app, dir, token, manual, None).await
+}
+
+async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool,
+                           site_round: Option<&SiteRound>) -> Result<(), &'static str> {
     use std::collections::{BTreeSet, BTreeMap};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
@@ -802,15 +976,37 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
             let mut measured = Vec::new();
             for item in erows.iter().skip(slot).step_by(ENGINE_WORKERS) {
                 if Instant::now() >= deadline { break; }
-                measured.extend(engine_probe(app, dir, item, variant_plan, deadline).await);
+                measured.extend(engine_probe(app, dir, item, variant_plan, deadline, site_round).await);
             }
             measured
         }
     };
-    let (a,b,c,d,e,f,g,h,i,j) = tokio::join!(variant_worker(0), variant_worker(1), variant_worker(2), variant_worker(3),
-        variant_worker(4), variant_worker(5), variant_worker(6), variant_worker(7), engine_worker(0), engine_worker(1));
+    let x_measure = async {
+        let (a,b,c,d,e,f,g,h) = tokio::join!(variant_worker(0), variant_worker(1), variant_worker(2), variant_worker(3),
+            variant_worker(4), variant_worker(5), variant_worker(6), variant_worker(7));
+        let out: Vec<Value> = [a,b,c,d,e,f,g,h].into_iter().flatten().collect();
+        if let Some(sites) = site_round {
+            let passed: BTreeSet<&str> = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).filter_map(probe_id).collect();
+            let site_worker = |slot: usize| {
+                let vrows = &vrows;
+                let x_exited = &x_exited;
+                let passed = &passed;
+                async move {
+                    for row in vrows.iter().skip(slot).step_by(4) {
+                        if x_exited.load(Ordering::Acquire) || Instant::now() >= sites.until { break; }
+                        let (Some(p), Some(id)) = (probe_port(row), probe_id(row)) else { continue; };
+                        if passed.contains(id) { sites.route(id, p, false).await; }
+                    }
+                }
+            };
+            tokio::join!(site_worker(0), site_worker(1), site_worker(2), site_worker(3));
+        }
+        out
+    };
+    let (mut out, i, j) = tokio::join!(x_measure, engine_worker(0), engine_worker(1));
     drop(xray);
-    let out: Vec<Value> = [a,b,c,d,e,f,g,h,i,j].into_iter().flatten().collect();
+    out.extend(i);
+    out.extend(j);
     let n = out.len();
     let passed = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).count();
     if n == 0 { skip("no_measurement"); return Err("no_measurement"); }
