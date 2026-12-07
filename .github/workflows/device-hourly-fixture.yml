@@ -1,0 +1,52 @@
+name: Device hourly probe regression
+on:
+  push:
+    branches:
+      - ci/device-hourly-test-20261207
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eu
+          git diff --exit-code 0bf5a173942f8fb3c5914eadd25d920de73be3c5 -- desktop
+          root="$RUNNER_TEMP/hourly-probe"
+          mkdir -p "$root/src"
+          cd "$root"
+          cat > Cargo.toml <<'CARGO'
+          [package]
+          name = "hourly-probe-regression"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          serde_json = "1.0.149"
+          CARGO
+          python3 - "$GITHUB_WORKSPACE" <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          source = (root / "desktop/src-tauri/src/probe.rs").read_text()
+          tests = (root / "desktop/tests/probe_variants_regression.rs").read_text()
+          code = source[source.index("const DEVICE_VARIANT_INTERVAL_MS:"):source.index("const VARIANT_LATENCY:")]
+          cases = tests[tests.index("#[test]\nfn matches_fast_and_legacy_payload_sizes"): ]
+          prefix = "use serde_json::Value; fn now_ms() -> u64 { 18_000_000 }\n"
+          disk = """
+          #[test]
+          fn persisted_legacy_interval_does_not_override_hourly_schedule() {
+              let dir = std::env::temp_dir().join(format!("legacy-interval-{}", std::process::id()));
+              std::fs::create_dir(&dir).unwrap();
+              std::fs::write(dir.join("vprobe_every_h"), "6").unwrap();
+              std::fs::write(dir.join("vprobe_last"), "14400001").unwrap();
+              assert!(!super::variants_due(&dir));
+              std::fs::write(dir.join("vprobe_last"), "14400000").unwrap();
+              assert!(super::variants_due(&dir));
+              std::fs::remove_dir_all(dir).unwrap();
+          }
+          """
+          Path("src/lib.rs").write_text(prefix + code + "#[cfg(test)] mod tests { use super::VariantPlan; use serde_json::json;\n" + cases + disk + "}\n")
+          PY
+          cargo test -- --nocapture
