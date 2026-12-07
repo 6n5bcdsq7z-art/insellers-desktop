@@ -76,8 +76,18 @@ fn matches_fast_and_legacy_payload_sizes_to_the_actual_endpoint() {
     let fast = VariantPlan::new(&modern, true);
     assert_eq!(fast.bytes, 32768);
     assert!(fast.payload.ends_with("/32k"));
-    assert_eq!(VariantPlan::new(&modern, false).bytes, 262144);
+    assert_eq!(VariantPlan::new(&modern, false).bytes, 32768);
     let incompatible = json!({"small":"https://example.invalid/probe/32k", "big":"https://example.invalid/probe/32k"});
-    assert_eq!(VariantPlan::new(&incompatible, false).bytes, 131072);
+    assert_eq!(VariantPlan::new(&incompatible, false).payload, "https://vpn.insellers.su/probe/32k");
     assert_eq!(VariantPlan::new(&json!({}), true).bytes, 32768);
+}
+
+
+#[test]
+fn device_check_does_not_inherit_the_old_six_hour_interval() {
+    let t = 14_400_000;
+    assert!(super::device_variant_due(0, t));
+    assert!(!super::device_variant_due(t, t + 3_599_999));
+    assert!(super::device_variant_due(t, t + 3_600_000));
+    assert!(super::device_variant_due(t, t - 60));
 }

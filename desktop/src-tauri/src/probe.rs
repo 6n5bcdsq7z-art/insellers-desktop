@@ -506,16 +506,22 @@ async fn user_busy() -> bool {
     crate::upd::phys_rx(&mut nets) / 3 > 150 * 1024
 }
 
-/// Пора ли (раз в every_h из плана; переподключения не учащают). Время ставим только когда замер реально пошёл.
-pub fn variants_due(dir: &std::path::Path) -> bool {
-    let rd = |n: &str| std::fs::read_to_string(dir.join(n)).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
-    let (last, every) = (rd("vprobe_last"), rd("vprobe_every_h").clamp(1, 48));
-    let now = crate::now_ms();
-    last == 0 || now < last || now - last >= every * 3600_000
+const DEVICE_VARIANT_INTERVAL_MS: u64 = 3_600_000;
+
+fn device_variant_due(last: u64, now: u64) -> bool {
+    last == 0 || now < last || now - last >= DEVICE_VARIANT_INTERVAL_MS
 }
 
-// Manual runs use the first-party 32 KiB completeness check; scheduled runs retain the
-// server's larger payload for quality sampling. Never infer expected bytes from a substring.
+/// Hourly local check while awake. Old server-plan cadence is a legacy cache,
+/// not a reason to postpone the current device acceptance round to six hours.
+pub fn variants_due(dir: &std::path::Path) -> bool {
+    let last = std::fs::read_to_string(dir.join("vprobe_last")).ok()
+        .and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(0);
+    device_variant_due(last, crate::now_ms())
+}
+
+// Keep hourly checks small. A validated, complete first-party body is
+// required in both modes; website checks remain explicitly user-triggered.
 #[derive(Clone, Copy)]
 struct VariantPlan {
     payload: &'static str,
@@ -523,20 +529,8 @@ struct VariantPlan {
     manual: bool,
 }
 impl VariantPlan {
-    fn new(urls: &Value, manual: bool) -> Self {
-        let (payload, bytes) = if manual {
-            // The server's small probe and the legacy fallback share this canonical endpoint.
-            const SMALL: &str = "https://vpn.insellers.su/probe/32k";
-            (SMALL, 32768)
-        } else {
-            match urls["big"].as_str() {
-                Some("https://vpn.insellers.su/probe/32k") => ("https://vpn.insellers.su/probe/32k", 32768),
-                Some("https://vpn.insellers.su/probe/64k") => ("https://vpn.insellers.su/probe/64k", 65536),
-                Some("https://vpn.insellers.su/probe/256k") => ("https://vpn.insellers.su/probe/256k", 262144),
-                _ => ("https://vpn.insellers.su/probe/128k", 131072),
-            }
-        };
-        Self { payload, bytes, manual }
+    fn new(_urls: &Value, manual: bool) -> Self {
+        Self { payload: "https://vpn.insellers.su/probe/32k", bytes: 32768, manual }
     }
 }
 
@@ -1135,7 +1129,6 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     if saved == 0 { return Err("upload"); }
     if !manual || n == requested {
         let _ = std::fs::write(dir.join("vprobe_last"), crate::now_ms().to_string());
-        let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
     }
     if saved == n && n == requested { Ok(()) } else { Err("partial") }
 }
