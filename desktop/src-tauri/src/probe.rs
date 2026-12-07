@@ -537,6 +537,10 @@ impl VariantPlan {
 const VARIANT_LATENCY: &str = "https://vpn.insellers.su/probe/204";
 const VARIANT_WORKERS: usize = 8;
 const ENGINE_WORKERS: usize = 2;
+// Leave the polling UI and site checks bounded, but don't end primary
+// measurements at 23 seconds while validated advertised rows are still queued.
+const MANUAL_VARIANT_BUDGET: Duration = Duration::from_secs(40);
+const ENGINE_SITE_SLICE: Duration = Duration::from_millis(1800);
 
 #[cfg(test)]
 #[path = "../../tests/probe_variants_regression.rs"]
@@ -789,9 +793,26 @@ async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Valu
     // A verified first-party row must not wait for the optional site tests.
     if let Some(row) = measured.as_ref() { stage_variant_result(progress, id, Some(row)).await; }
     if measured.as_ref().is_some_and(|r| r["ok"].as_bool() == Some(true)) {
-        if let Some(sites) = site_round { sites.route(id, port, true).await; }
+        if let Some(sites) = site_round {
+            // Supplemental website evidence must not occupy this engine slot
+            // for its entire global budget while other primary routes wait.
+            let _ = tokio::time::timeout(ENGINE_SITE_SLICE, sites.route(id, port, true)).await;
+        }
     }
     measured
+}
+
+// Dispatch one route per exact public-choice key before scheduling fallbacks.
+fn prioritize_primary_routes(rows: &mut [Value]) {
+    let mut keys = std::collections::BTreeMap::new();
+    let mut priorities = std::collections::BTreeMap::new();
+    for row in rows.iter() {
+        let Some(id) = probe_id(row) else { continue; };
+        let seen = keys.entry(progress_key(id)).or_insert(0usize);
+        priorities.insert(id.to_owned(), *seen);
+        *seen += 1;
+    }
+    rows.sort_by_key(|row| probe_id(row).and_then(|id| priorities.get(id)).copied().unwrap_or(usize::MAX));
 }
 
 // Optional, explicitly requested website HTML checks. The measured samples
@@ -1005,7 +1026,7 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     let engs = plan["engines"].as_array().unwrap_or(&empty);
     if vs.is_empty() && engs.is_empty() { skip("empty_plan"); return Err("empty_plan"); }
     let variant_plan = VariantPlan::new(&plan["urls"], manual);
-    let deadline = Instant::now() + Duration::from_secs(if manual { 23 } else { 62 });
+    let deadline = Instant::now() + if manual { MANUAL_VARIANT_BUDGET } else { Duration::from_secs(62) };
 
     // A duplicated or occupied port is not a result; never send a legacy route's
     // probe through another sidecar or the user's live local proxy.
@@ -1021,8 +1042,12 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
             counted_ports.get(&p) == Some(&1) && known_ids.insert(id.to_owned())
         }).cloned().collect()
     };
-    let vrows = rows(vs, &mut known_ids);
-    let erows = rows(engs, &mut known_ids);
+    let mut vrows = rows(vs, &mut known_ids);
+    let mut erows = rows(engs, &mut known_ids);
+    if manual {
+        prioritize_primary_routes(&mut vrows);
+        prioritize_primary_routes(&mut erows);
+    }
     let requested = vs.len() + engs.len();
 
     let mut xray = SidecarGuard { child: None, config: dir.join("probe-variants.json") };
@@ -1286,6 +1311,22 @@ pub async fn funnel_now() -> Value {
 mod variant_progress_tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn unique_public_choices_precede_secondary_exits_without_dropping_rows() {
+        let original = [
+            "v1|reality|nl1|vision|ws|edge",
+            "v1|reality|nl2|vision|tcp|edge",
+            "v1|tuic|nl1|auto|udp|edge",
+            "v1|tuic|nl2|auto|udp|edge",
+            "v1|mieru|nl1|auto|tcp|edge",
+        ];
+        let mut rows: Vec<_> = original.iter().map(|id| json!({"id": id})).collect();
+        assert_eq!(rows.iter().filter_map(probe_id).count(), original.len());
+        prioritize_primary_routes(&mut rows);
+        assert_eq!(rows.iter().filter_map(probe_id).collect::<Vec<_>>(),
+                   vec![original[0], original[2], original[4], original[1], original[3]]);
+    }
 
     #[test]
     fn flushes_while_producers_are_open_and_counts_only_acknowledgements() {
