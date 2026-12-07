@@ -1,0 +1,44 @@
+name: Probe progress regression
+on:
+  push:
+    branches:
+      - ci/probe-progress-test-20261207
+permissions:
+  contents: read
+jobs:
+  grouping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise exact Rust functions against fixture rows
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/probe-progress"
+          mkdir -p "$root/src"
+          cd "$root"
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "probe-progress-fixture"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          tokio = { version = "1.50.0", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+          serde_json = "1.0.149"
+          EOF
+          python3 - "$GITHUB_WORKSPACE/desktop/src-tauri/src/probe.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          s=Path(sys.argv[1]).read_text()
+          code=s[s.index("type ProgressRow ="):s.index("async fn engine_probe(")]
+          fixture=s[s.index("#[cfg(test)]\nmod variant_progress_tests"):]
+          prefix="""use serde_json::{Value,json};
+          use std::time::Duration;
+          mod tauri { pub mod async_runtime {
+            pub use tokio::sync::mpsc::{channel,Sender,Receiver};
+            pub fn block_on<T: std::future::Future>(x:T)->T::Output { tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(x) }
+          }}
+          """
+          Path("src/lib.rs").write_text(prefix+code+fixture)
+          PY
+          cargo test -- --nocapture
