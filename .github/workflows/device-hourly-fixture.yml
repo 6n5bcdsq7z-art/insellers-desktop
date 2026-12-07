@@ -26,6 +26,8 @@ jobs:
           edition = "2021"
           [dependencies]
           serde_json = "1.0.149"
+          reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+          tokio = { version = "1", features = ["macros", "rt"] }
           CARGO
           python3 - "$GITHUB_WORKSPACE" <<'PY'
           from pathlib import Path
@@ -34,9 +36,21 @@ jobs:
           source = (root / "desktop/src-tauri/src/probe.rs").read_text()
           tests = (root / "desktop/tests/probe_variants_regression.rs").read_text()
           code = source[source.index("const DEVICE_VARIANT_INTERVAL_MS:"):source.index("const VARIANT_LATENCY:")]
-          cases = tests[tests.index("#[test]\nfn matches_fast_and_legacy_payload_sizes"): ]
-          prefix = "use serde_json::Value; fn now_ms() -> u64 { 18_000_000 }\n"
+          code += source[source.index("const VARIANT_LATENCY:"):source.index("#[derive(Default)]\nstruct SidecarGuard")].replace('#[cfg(test)]\n#[path = "../../tests/probe_variants_regression.rs"]\nmod probe_variants_regression;', "")
+          cases = tests
+          prefix = "use serde_json::{Value,json}; use std::time::{Duration,Instant}; fn now_ms() -> u64 { 18_000_000 }\n"
           disk = """
+          #[tokio::test]
+          async fn full_32k_and_short_16k_are_not_equivalent() {
+              for (size, want_class) in [(32768,"NONE"),(16384,"SHORT_READ")] {
+                  let mut body = format!("HTTP/1.1 200 OK\\r\\nContent-Length: {size}\\r\\nConnection: close\\r\\n\\r\\n").into_bytes();
+                  body.resize(body.len() + size, b'x');
+                  let (url, worker) = reply(Box::leak(body.into_boxed_slice()), Duration::ZERO);
+                  let sample = exact_response(&client(), &url, 32768, Duration::from_secs(2)).await;
+                  assert_eq!((sample.got, sample.class), (size, want_class));
+                  worker.join().unwrap();
+              }
+          }
           #[test]
           fn persisted_legacy_interval_does_not_override_hourly_schedule() {
               let dir = std::env::temp_dir().join(format!("legacy-interval-{}", std::process::id()));
@@ -49,6 +63,6 @@ jobs:
               std::fs::remove_dir_all(dir).unwrap();
           }
           """
-          Path("src/lib.rs").write_text(prefix + code + "#[cfg(test)] mod tests { use super::VariantPlan; use serde_json::json;\n" + cases + disk + "}\n")
+          Path("src/lib.rs").write_text(prefix + code + "#[cfg(test)] mod tests {\n" + cases + disk + "}\n")
           PY
           cargo test -- --nocapture
