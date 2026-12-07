@@ -662,8 +662,87 @@ async fn wait_local(port: u16, deadline: Instant, exited: &std::sync::atomic::At
     false
 }
 
+// Keep each completed manual measurement in exactly one upload. A missing
+// acknowledgement is not retried: the server may already have saved the rows.
+async fn upload_variant_rows(
+    direct: &reqwest::Client, token: &str, results: Vec<Value>,
+) -> usize {
+    let count = results.len();
+    let body = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
+                      "version": env!("CARGO_PKG_VERSION"), "results": results});
+    match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", token)
+        .json(&body).send().await {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok()
+            .and_then(|r| r["saved"].as_u64()).unwrap_or_default().min(count as u64) as usize,
+        _ => 0,
+    }
+}
+
+type ProgressRow = (String, Option<Value>);
+
+fn progress_key(id: &str) -> String {
+    let v: Vec<&str> = id.split('|').collect();
+    if v.len() != 6 { return id.to_owned(); }
+    // A public AUTO choice aggregates exact variants across nodes. Keep those
+    // rows in one POST: the reader selects only the newest timestamp per choice.
+    match v[1] {
+        "reality" => format!("{}|{}|{}", v[1], v[3], v[5]),
+        "xhttp" | "vmess" | "trojan" | "ss" | "vless-vision" | "vless-grpc" | "trojan-ws" | "vmess-ws" | "ws" =>
+            v[1..].join("|"),
+        kind => kind.to_owned(),
+    }
+}
+
+async fn stage_variant_result(
+    progress: Option<&tauri::async_runtime::Sender<ProgressRow>>, id: &str, row: Option<&Value>,
+) {
+    if let Some(tx) = progress {
+        let _ = tx.send((progress_key(id), row.cloned())).await;
+    }
+}
+
+async fn flush_variant_progress<F, Fut>(
+    mut pending: tauri::async_runtime::Receiver<ProgressRow>,
+    mut groups: std::collections::BTreeMap<String, (usize, Vec<Value>)>,
+    mut upload: F,
+) -> usize
+where
+    F: FnMut(Vec<Value>) -> Fut,
+    Fut: std::future::Future<Output = usize>,
+{
+    const BATCH_SIZE: usize = 4;
+    let mut saved = 0;
+    while let Some(mut item) = pending.recv().await {
+        let until = tokio::time::Instant::now() + Duration::from_millis(350);
+        let mut batch = Vec::new();
+        loop {
+            let (key, row) = item;
+            if let Some((left, rows)) = groups.get_mut(&key) {
+                if let Some(row) = row { rows.push(row); }
+                *left -= 1;
+                if *left == 0 {
+                    // The API caps each request at 64; ordinary groups have
+                    // at most one row per node. Never split siblings across POSTs.
+                    if batch.len() + rows.len() > 64 && !batch.is_empty() {
+                        saved += upload(std::mem::take(&mut batch)).await;
+                    }
+                    batch.append(rows);
+                    groups.remove(&key);
+                }
+            }
+            if batch.len() >= BATCH_SIZE { break; }
+            match tokio::time::timeout_at(until, pending.recv()).await {
+                Ok(Some(row)) => item = row,
+                _ => break,
+            }
+        }
+        if !batch.is_empty() { saved += upload(batch).await; }
+    }
+    saved
+}
+
 async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Value, plan: VariantPlan, deadline: Instant,
-                      site_round: Option<&SiteRound>) -> Option<Value> {
+                      site_round: Option<&SiteRound>, progress: Option<&tauri::async_runtime::Sender<ProgressRow>>) -> Option<Value> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
     let id = probe_id(item)?;
@@ -700,6 +779,8 @@ async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Valu
     if !wait_local(port, ready_by, &exited).await { return None; }
     let measured = measure_variant(id, port, true, plan, deadline).await;
     if exited.load(Ordering::Acquire) { return None; }
+    // A verified first-party row must not wait for the optional site tests.
+    if let Some(row) = measured.as_ref() { stage_variant_result(progress, id, Some(row)).await; }
     if measured.as_ref().is_some_and(|r| r["ok"].as_bool() == Some(true)) {
         if let Some(sites) = site_round { sites.route(id, port, true).await; }
     }
@@ -965,67 +1046,90 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     }
     let can_xray = xray.child.is_some();
     let ready_by = deadline.min(Instant::now() + Duration::from_secs(if manual { 4 } else { 10 }));
-    let variant_worker = |slot: usize| {
-        let vrows = &vrows;
-        let x_exited = &x_exited;
-        async move {
-            let mut measured = Vec::new();
-            if !can_xray { return measured; }
-            for item in vrows.iter().skip(slot).step_by(VARIANT_WORKERS) {
-                if Instant::now() >= deadline || x_exited.load(Ordering::Acquire) { break; }
-                let (Some(p), Some(id)) = (probe_port(item), probe_id(item)) else { continue; };
-                if !wait_local(p, ready_by.max(Instant::now() + Duration::from_millis(100)).min(deadline), x_exited).await { continue; }
-                let value = measure_variant(id, p, false, variant_plan, deadline).await;
-                if !x_exited.load(Ordering::Acquire) { measured.extend(value); }
-            }
-            measured
+    let (tx, rx) = tauri::async_runtime::channel(64);
+    let reports = manual.then_some(tx);
+    let mut groups = BTreeMap::new();
+    if manual {
+        for id in vrows.iter().chain(&erows).filter_map(probe_id) {
+            groups.entry(progress_key(id)).or_insert_with(|| (0usize, Vec::new())).0 += 1;
         }
-    };
-    let engine_worker = |slot: usize| {
-        let erows = &erows;
-        async move {
-            let mut measured = Vec::new();
-            for item in erows.iter().skip(slot).step_by(ENGINE_WORKERS) {
-                if Instant::now() >= deadline { break; }
-                measured.extend(engine_probe(app, dir, item, variant_plan, deadline, site_round).await);
-            }
-            measured
-        }
-    };
-    let x_measure = async {
-        let (a,b,c,d,e,f,g,h) = tokio::join!(variant_worker(0), variant_worker(1), variant_worker(2), variant_worker(3),
-            variant_worker(4), variant_worker(5), variant_worker(6), variant_worker(7));
-        let out: Vec<Value> = [a,b,c,d,e,f,g,h].into_iter().flatten().collect();
-        if let Some(sites) = site_round {
-            let passed: BTreeSet<&str> = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).filter_map(probe_id).collect();
-            let site_worker = |slot: usize| {
-                let vrows = &vrows;
-                let x_exited = &x_exited;
-                let passed = &passed;
-                async move {
-                    for row in vrows.iter().skip(slot).step_by(4) {
-                        if x_exited.load(Ordering::Acquire) || Instant::now() >= sites.until { break; }
-                        let (Some(p), Some(id)) = (probe_port(row), probe_id(row)) else { continue; };
-                        if passed.contains(id) { sites.route(id, p, false).await; }
-                    }
+    }
+    let measure = async move {
+        let progress = reports.as_ref();
+        let variant_worker = |slot: usize| {
+            let vrows = &vrows;
+            let x_exited = &x_exited;
+            async move {
+                let mut measured = Vec::new();
+                for item in vrows.iter().skip(slot).step_by(VARIANT_WORKERS) {
+                    let (Some(p), Some(id)) = (probe_port(item), probe_id(item)) else { continue; };
+                    let value = if can_xray && Instant::now() < deadline && !x_exited.load(Ordering::Acquire)
+                        && wait_local(p, ready_by.max(Instant::now() + Duration::from_millis(100)).min(deadline), x_exited).await
+                    {
+                        measure_variant(id, p, false, variant_plan, deadline).await
+                            .filter(|_| !x_exited.load(Ordering::Acquire))
+                    } else { None };
+                    stage_variant_result(progress, id, value.as_ref()).await;
+                    measured.extend(value);
                 }
-            };
-            tokio::join!(site_worker(0), site_worker(1), site_worker(2), site_worker(3));
-        }
+                measured
+            }
+        };
+        let engine_worker = |slot: usize| {
+            let erows = &erows;
+            async move {
+                let mut measured = Vec::new();
+                for item in erows.iter().skip(slot).step_by(ENGINE_WORKERS) {
+                    let value = if Instant::now() < deadline {
+                        engine_probe(app, dir, item, variant_plan, deadline, site_round, progress).await
+                    } else { None };
+                    if value.is_none() {
+                        if let Some(id) = probe_id(item) { stage_variant_result(progress, id, None).await; }
+                    }
+                    measured.extend(value);
+                }
+                measured
+            }
+        };
+        let x_measure = async {
+            let (a,b,c,d,e,f,g,h) = tokio::join!(variant_worker(0), variant_worker(1), variant_worker(2), variant_worker(3),
+                variant_worker(4), variant_worker(5), variant_worker(6), variant_worker(7));
+            let out: Vec<Value> = [a,b,c,d,e,f,g,h].into_iter().flatten().collect();
+            if let Some(sites) = site_round {
+                let passed: BTreeSet<&str> = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).filter_map(probe_id).collect();
+                let site_worker = |slot: usize| {
+                    let vrows = &vrows;
+                    let x_exited = &x_exited;
+                    let passed = &passed;
+                    async move {
+                        for row in vrows.iter().skip(slot).step_by(4) {
+                            if x_exited.load(Ordering::Acquire) || Instant::now() >= sites.until { break; }
+                            let (Some(p), Some(id)) = (probe_port(row), probe_id(row)) else { continue; };
+                            if passed.contains(id) { sites.route(id, p, false).await; }
+                        }
+                    }
+                };
+                tokio::join!(site_worker(0), site_worker(1), site_worker(2), site_worker(3));
+            }
+            out
+        };
+        let (mut out, i, j) = tokio::join!(x_measure, engine_worker(0), engine_worker(1));
+        drop(xray);
+        out.extend(i);
+        out.extend(j);
         out
     };
-    let (mut out, i, j) = tokio::join!(x_measure, engine_worker(0), engine_worker(1));
-    drop(xray);
-    out.extend(i);
-    out.extend(j);
+    let (out, progress_saved) = tokio::join!(measure, async {
+        if manual {
+            flush_variant_progress(rx, groups, |batch| upload_variant_rows(&direct, &token, batch)).await
+        } else {
+            0
+        }
+    });
     let n = out.len();
     let passed = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).count();
     if n == 0 { skip("no_measurement"); return Err("no_measurement"); }
-    let body = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
-                      "version": env!("CARGO_PKG_VERSION"), "results": out});
-    let saved = match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", &token)
-        .json(&body).send().await { Ok(r) if r.status().is_success() => r.json::<Value>().await.ok()
-            .and_then(|r| r["saved"].as_u64()).unwrap_or_default() as usize, _ => 0 };
+    let saved = if manual { progress_saved } else { upload_variant_rows(&direct, &token, out).await };
     crate::remote_log("probe.variants", json!({"ok": saved == n, "manual": manual, "n": n, "passed": passed,
         "saved": saved, "unmeasured": requested.saturating_sub(n)}));
     if saved == 0 { return Err("upload"); }
@@ -1157,4 +1261,48 @@ pub async fn funnel_now() -> Value {
            "vpn": {"path": crate::vpn::cur_path()},
            "udp": {"note": "Hysteria/AmneziaWG без своего протокола не проверяются - только текущее подключение"},
            "ms": t0.elapsed().as_millis() as u64})
+}
+
+
+#[cfg(test)]
+mod variant_progress_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn flushes_while_producers_are_open_and_counts_only_acknowledgements() {
+        tauri::async_runtime::block_on(async {
+            let (tx, rx) = tauri::async_runtime::channel(8);
+            let (ack_tx, mut ack_rx) = tauri::async_runtime::channel(8);
+            let submitted = Mutex::new(Vec::new());
+            let groups = [("a".to_owned(), (1, vec![])), ("b".to_owned(), (4, vec![])),
+                          ("c".to_owned(), (2, vec![]))].into_iter().collect();
+            let flushed = flush_variant_progress(rx, groups, |batch| {
+                let ack_tx = &ack_tx;
+                let submitted = &submitted;
+                async move {
+                    let ids: Vec<u64> = batch.into_iter().map(|row| row.as_u64().unwrap()).collect();
+                    let saved = ids.iter().filter(|id| **id != 6).count();
+                    submitted.lock().unwrap().extend(ids);
+                    ack_tx.send(saved).await.unwrap();
+                    saved
+                }
+            });
+            let producer = async move {
+                tx.send(("b".to_owned(), Some(json!(2)))).await.unwrap();
+                tx.send(("a".to_owned(), Some(json!(1)))).await.unwrap();
+                assert_eq!(tokio::time::timeout(Duration::from_secs(3), ack_rx.recv()).await.unwrap(), Some(1));
+                for id in 3..=5 { tx.send(("b".to_owned(), Some(json!(id)))).await.unwrap(); }
+                tx.send(("c".to_owned(), Some(json!(6)))).await.unwrap();
+                tx.send(("c".to_owned(), None)).await.unwrap();
+                // Closure of the producer flushes the last partial batch.
+                drop(tx);
+                assert_eq!(ack_rx.recv().await, Some(4));
+                assert_eq!(ack_rx.recv().await, Some(0));
+            };
+            let (saved, ()) = tokio::join!(flushed, producer);
+            assert_eq!(saved, 5);
+            assert_eq!(submitted.into_inner().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        });
+    }
 }

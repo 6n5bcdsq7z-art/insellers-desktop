@@ -68,7 +68,7 @@ def run(a):
             for kind in ('naive','tuic','mieru','anytls'):
                 print('fixture: '+kind+' startup',flush=True)
                 folder=root/kind;folder.mkdir();local,remote=port(),port()
-                profile={'protocol':kind,'server':'r1.insellers.su','server_port':remote,'username':('m_'+'a'*62) if kind=='mieru' else ('n_'+'a'*64),'password':'b'*64,'uuid':'00000000-0000-4000-8000-000000000001','expires_ms':int(time.time()*1000)+300000,'dns':{'url':'https://vpn.insellers.su/dns-query/fixture','host':'vpn.insellers.su','ip':'89.110.97.227'}}
+                profile={'protocol':kind,'server':'r1.insellers.su','server_port':remote,'username':('m_'+'a'*62) if kind=='mieru' else ('n_'+'a'*64),'password':'b'*64,'uuid':'00000000-0000-4000-8000-000000000001','expires_ms':int(time.time()*1000)+300000,'dns':{'url':'https://vpn.insellers.su/dns-query/fixture','host':'vpn.insellers.su','ip':'94.103.90.173'}}
                 subprocess.run([str(a.emit),write(folder/'profile.json',profile),str(folder),str(local)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 config=json.loads((folder/'engine.json').read_text());server=None;client=None
                 try:
