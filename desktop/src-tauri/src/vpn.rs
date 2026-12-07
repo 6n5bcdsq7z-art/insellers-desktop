@@ -1769,25 +1769,6 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         }
     });
 
-    // 5б) замеры связи для центра диагностики (26.09): через 2 мин и раз в час, мимо туннеля, пока живо это подключение
-    let pr = app.clone();
-    tauri::async_runtime::spawn(async move {
-        crate::tokio_sleep(120).await;
-        loop {
-            if cur_gen(&pr) != watch_gen || !wanted(&pr) { break; }
-            if let Ok(d) = data_dir(&pr) {
-                if crate::probe::due(&d) {
-                    crate::probe::run_once(crate::load_token(), d.clone()).await;
-                }
-                // 26.09 ночь: замер вариантов конфигурации для диагностической машины (раз в час, ~0.5 МБ)
-                if crate::probe::variants_due(&d) {
-                    let _ = crate::probe::run_variants(&pr, &d, crate::load_token(), false).await;
-                }
-            }
-            crate::tokio_sleep(300).await;
-        }
-    });
-
     // 6а) 27.09 (п.5): быстрый сторож заморозки - счётчики ядра раз в секунду, мгновенное переключение пути
     {
         let (fa, fd, fc) = (app.clone(), dir.clone(), choice.clone());

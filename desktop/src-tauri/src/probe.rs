@@ -978,6 +978,7 @@ pub async fn run_variant_sites(app: &tauri::AppHandle, dir: &std::path::Path, to
 }
 
 pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
+    if !manual { return Err("manual_only"); }
     run_variant_round(app, dir, token, manual, None).await
 }
 
