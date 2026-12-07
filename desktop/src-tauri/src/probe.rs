@@ -663,11 +663,11 @@ async fn wait_local(port: u16, deadline: Instant, exited: &std::sync::atomic::At
 // Keep each completed manual measurement in exactly one upload. A missing
 // acknowledgement is not retried: the server may already have saved the rows.
 async fn upload_variant_rows(
-    direct: &reqwest::Client, token: &str, results: Vec<Value>,
+    direct: &reqwest::Client, token: &str, round_id: &str, results: Vec<Value>,
 ) -> usize {
     let count = results.len();
     let body = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
-                      "version": env!("CARGO_PKG_VERSION"), "results": results});
+                      "version": env!("CARGO_PKG_VERSION"), "round_id": round_id, "results": results});
     match direct.post(format!("{}/api/app/variant-probe", crate::BASE)).header("X-App-Token", token)
         .json(&body).send().await {
         Ok(r) if r.status().is_success() => r.json::<Value>().await.ok()
@@ -712,7 +712,6 @@ where
 
 async fn flush_variant_progress<F, Fut, G>(
     mut pending: tauri::async_runtime::Receiver<ProgressRow>,
-    mut groups: std::collections::BTreeMap<String, (usize, Vec<Value>)>,
     mut upload: F,
     mut acknowledged: G,
 ) -> usize
@@ -727,20 +726,7 @@ where
         let until = tokio::time::Instant::now() + Duration::from_millis(350);
         let mut batch = Vec::new();
         loop {
-            let (key, row) = item;
-            if let Some((left, rows)) = groups.get_mut(&key) {
-                if let Some(row) = row { rows.push(row); }
-                *left -= 1;
-                if *left == 0 {
-                    // The API caps each request at 64; ordinary groups have
-                    // at most one row per node. Never split siblings across POSTs.
-                    if batch.len() + rows.len() > 64 && !batch.is_empty() {
-                        saved += upload_progress_batch(std::mem::take(&mut batch), &mut upload, &mut acknowledged).await;
-                    }
-                    batch.append(rows);
-                    groups.remove(&key);
-                }
-            }
+            if let Some(row) = item.1 { batch.push(row); }
             if batch.len() >= BATCH_SIZE { break; }
             match tokio::time::timeout_at(until, pending.recv()).await {
                 Ok(Some(row)) => item = row,
@@ -1080,12 +1066,10 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     let ready_by = deadline.min(Instant::now() + Duration::from_secs(if manual { 4 } else { 10 }));
     let (tx, rx) = tauri::async_runtime::channel(64);
     let reports = manual.then_some(tx);
-    let mut groups = BTreeMap::new();
-    if manual {
-        for id in vrows.iter().chain(&erows).filter_map(probe_id) {
-            groups.entry(progress_key(id)).or_insert_with(|| (0usize, Vec::new())).0 += 1;
-        }
-    }
+    static ROUND_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // Client correlation only; the server binds rows to the same device and network.
+    let round_id = format!("{:016x}{:08x}{:08x}", crate::now_ms(), std::process::id(),
+                           ROUND_SEQ.fetch_add(1, Ordering::Relaxed));
     let measure = async move {
         let progress = reports.as_ref();
         let variant_worker = |slot: usize| {
@@ -1154,7 +1138,7 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     let (out, progress_saved) = tokio::join!(measure, async {
         if manual {
             use tauri::Manager;
-            flush_variant_progress(rx, groups, |batch| upload_variant_rows(&direct, &token, batch), |saved| {
+            flush_variant_progress(rx, |batch| upload_variant_rows(&direct, &token, &round_id, batch), |saved| {
                 // The shared WebView reads only batches that the server acknowledged.
                 // Never wait for the slowest route or the optional site checks.
                 if let Some(window) = app.get_webview_window("main") {
@@ -1173,7 +1157,7 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     let n = out.len();
     let passed = out.iter().filter(|r| r["ok"].as_bool() == Some(true)).count();
     if n == 0 { skip("no_measurement"); return Err("no_measurement"); }
-    let saved = if manual { progress_saved } else { upload_variant_rows(&direct, &token, out).await };
+    let saved = if manual { progress_saved } else { upload_variant_rows(&direct, &token, &round_id, out).await };
     crate::remote_log("probe.variants", json!({"ok": saved == n, "manual": manual, "n": n, "passed": passed,
         "saved": saved, "unmeasured": requested.saturating_sub(n)}));
     if saved == 0 { return Err("upload"); }
@@ -1335,9 +1319,7 @@ mod variant_progress_tests {
             let (ack_tx, mut ack_rx) = tauri::async_runtime::channel(8);
             let submitted = Mutex::new(Vec::new());
             let notified = Mutex::new(Vec::new());
-            let groups = [("a".to_owned(), (1, vec![])), ("b".to_owned(), (4, vec![])),
-                          ("c".to_owned(), (2, vec![]))].into_iter().collect();
-            let flushed = flush_variant_progress(rx, groups, |batch| {
+            let flushed = flush_variant_progress(rx, |batch| {
                 let submitted = &submitted;
                 async move {
                     let ids: Vec<u64> = batch.into_iter().map(|row| row.as_u64().unwrap()).collect();
@@ -1351,8 +1333,8 @@ mod variant_progress_tests {
             });
             let producer = async move {
                 tx.send(("b".to_owned(), Some(json!(2)))).await.unwrap();
-                tx.send(("a".to_owned(), Some(json!(1)))).await.unwrap();
                 assert_eq!(tokio::time::timeout(Duration::from_secs(3), ack_rx.recv()).await.unwrap(), Some(1));
+                tx.send(("a".to_owned(), Some(json!(1)))).await.unwrap();
                 for id in 3..=5 { tx.send(("b".to_owned(), Some(json!(id)))).await.unwrap(); }
                 tx.send(("c".to_owned(), Some(json!(6)))).await.unwrap();
                 tx.send(("c".to_owned(), None)).await.unwrap();
@@ -1363,7 +1345,7 @@ mod variant_progress_tests {
             let (saved, ()) = tokio::join!(flushed, producer);
             assert_eq!(saved, 5);
             assert_eq!(notified.into_inner().unwrap(), vec![1, 4]);
-            assert_eq!(submitted.into_inner().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+            assert_eq!(submitted.into_inner().unwrap(), vec![2, 1, 3, 4, 5, 6]);
         });
     }
 }
