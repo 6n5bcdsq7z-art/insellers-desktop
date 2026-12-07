@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - run: |
           set -eu
           git diff --exit-code 0bf5a173942f8fb3c5914eadd25d920de73be3c5 -- desktop
