@@ -87,7 +87,7 @@ fn matches_fast_and_legacy_payload_sizes_to_the_actual_endpoint() {
 fn device_check_does_not_inherit_the_old_six_hour_interval() {
     let t = 14_400_000;
     assert!(super::device_variant_due(0, t));
-    assert!(!super::device_variant_due(t, t + 3_599_999));
-    assert!(super::device_variant_due(t, t + 3_600_000));
+    assert!(!super::device_variant_due(t, t + 1_799_999));
+    assert!(super::device_variant_due(t, t + 1_800_000));
     assert!(super::device_variant_due(t, t - 60));
 }

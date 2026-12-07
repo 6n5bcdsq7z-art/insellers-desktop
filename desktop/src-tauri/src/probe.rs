@@ -506,13 +506,13 @@ async fn user_busy() -> bool {
     crate::upd::phys_rx(&mut nets) / 3 > 150 * 1024
 }
 
-const DEVICE_VARIANT_INTERVAL_MS: u64 = 3_600_000;
+const DEVICE_VARIANT_INTERVAL_MS: u64 = 1_800_000;
 
 fn device_variant_due(last: u64, now: u64) -> bool {
     last == 0 || now < last || now - last >= DEVICE_VARIANT_INTERVAL_MS
 }
 
-/// Hourly local check while awake. Old server-plan cadence is a legacy cache,
+/// Half-hour local check while awake. Old server-plan cadence is a legacy cache,
 /// not a reason to postpone the current device acceptance round to six hours.
 pub fn variants_due(dir: &std::path::Path) -> bool {
     let last = std::fs::read_to_string(dir.join("vprobe_last")).ok()
@@ -520,7 +520,7 @@ pub fn variants_due(dir: &std::path::Path) -> bool {
     device_variant_due(last, crate::now_ms())
 }
 
-// Keep hourly checks small. A validated, complete first-party body is
+// Keep background checks small. A validated, complete first-party body is
 // required in both modes; website checks remain explicitly user-triggered.
 #[derive(Clone, Copy)]
 struct VariantPlan {
