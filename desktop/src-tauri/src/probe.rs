@@ -735,22 +735,57 @@ where
     saved
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EngineProbeStatus {
+    OmittedFromPlan, InvalidPlan, MissingProfile, InvalidProfile, MissingBinary,
+    PortUnavailable, ConfigWriteFailed, StartFailed, NotScheduled, NotReady, Exited, NoMeasurement,
+}
+
+impl EngineProbeStatus {
+    fn code(self) -> &'static str {
+        match self {
+            Self::OmittedFromPlan => "omitted_from_plan",
+            Self::InvalidPlan => "invalid_plan",
+            Self::MissingProfile => "missing_profile",
+            Self::InvalidProfile => "invalid_profile",
+            Self::MissingBinary => "missing_binary",
+            Self::PortUnavailable => "port_unavailable",
+            Self::ConfigWriteFailed => "config_write_failed",
+            Self::StartFailed => "start_failed",
+            Self::NotScheduled => "not_scheduled",
+            Self::NotReady => "not_ready",
+            Self::Exited => "exited",
+            Self::NoMeasurement => "no_measurement",
+        }
+    }
+}
+
+fn report_pegasus_status(status: EngineProbeStatus) {
+    // These are diagnostic states, not measured network failures. Never put
+    // them in the ranking or disclose the profile/configuration in logs.
+    crate::remote_log("probe.engine_status", json!({
+        "protocol": "trusttunnel", "status": status.code(),
+    }));
+}
+
 async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Value, plan: VariantPlan, deadline: Instant,
-                      site_round: Option<&SiteRound>, progress: Option<&tauri::async_runtime::Sender<ProgressRow>>) -> Option<Value> {
+                      site_round: Option<&SiteRound>, progress: Option<&tauri::async_runtime::Sender<ProgressRow>>) -> Result<Value, EngineProbeStatus> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
-    let id = probe_id(item)?;
-    let port = probe_port(item)?;
-    let kind = item["kind"].as_str()?;
-    let profile = item.get("profile").filter(|p| p.is_object())?;
-    if !crate::naive::available_protocol(kind) || !loopback_free(port) || Instant::now() >= deadline { return None; }
-    let cfg = crate::naive::engine(profile, port, crate::now_ms()).ok()?;
+    let id = probe_id(item).ok_or(EngineProbeStatus::InvalidPlan)?;
+    let port = probe_port(item).ok_or(EngineProbeStatus::InvalidPlan)?;
+    let kind = item["kind"].as_str().ok_or(EngineProbeStatus::InvalidPlan)?;
+    let profile = item.get("profile").filter(|p| p.is_object()).ok_or(EngineProbeStatus::MissingProfile)?;
+    if !crate::naive::available_protocol(kind) { return Err(EngineProbeStatus::MissingBinary); }
+    if !loopback_free(port) { return Err(EngineProbeStatus::PortUnavailable); }
+    if Instant::now() >= deadline { return Err(EngineProbeStatus::NotScheduled); }
+    let cfg = crate::naive::engine(profile, port, crate::now_ms()).map_err(|_| EngineProbeStatus::InvalidProfile)?;
     let settings = cfg.as_str().map(str::to_owned).unwrap_or_else(|| cfg.to_string());
     let path = dir.join(format!("probe-engine-{port}.json"));
-    if !crate::private_file::write_private(&path, &settings) { return None; }
+    if !crate::private_file::write_private(&path, &settings) { return Err(EngineProbeStatus::ConfigWriteFailed); }
     let mut guard = SidecarGuard { child: None, config: path };
     let ps = guard.config.to_string_lossy().to_string();
-    let mut cmd = app.shell().sidecar(crate::naive::binary_name(kind)).ok()?
+    let mut cmd = app.shell().sidecar(crate::naive::binary_name(kind)).map_err(|_| EngineProbeStatus::MissingBinary)?
         .env("XRAY_LOCATION_ASSET", dir.to_string_lossy().to_string());
     if kind == "mieru" { cmd = cmd.env("MIERU_CONFIG_JSON_FILE", ps.clone()); }
     let args = match kind {
@@ -759,7 +794,7 @@ async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Valu
         "mieru" => vec!["run".to_owned()],
         _ => vec![ps],
     };
-    let (mut rx, child) = cmd.args(args).spawn().ok()?;
+    let (mut rx, child) = cmd.args(args).spawn().map_err(|_| EngineProbeStatus::StartFailed)?;
     guard.child = Some(child);
     let exited = Arc::new(AtomicBool::new(false));
     let flag = exited.clone();
@@ -770,15 +805,20 @@ async fn engine_probe(app: &tauri::AppHandle, dir: &std::path::Path, item: &Valu
         flag.store(true, Ordering::Release);
     });
     let ready_by = deadline.min(Instant::now() + Duration::from_secs(if plan.manual { 5 } else { 12 }));
-    if !wait_local(port, ready_by, &exited).await { return None; }
+    if !wait_local(port, ready_by, &exited).await {
+        return Err(if exited.load(Ordering::Acquire) { EngineProbeStatus::Exited } else { EngineProbeStatus::NotReady });
+    }
     let measured = measure_variant(id, port, true, plan, deadline).await;
-    if exited.load(Ordering::Acquire) { return None; }
+    let child_exited = exited.load(Ordering::Acquire);
+    let verified = measured.as_ref().is_some_and(|r| r["ok"].as_bool() == Some(true));
+    // A completed first-party transfer remains evidence after the sidecar exits.
+    if child_exited && !verified { return Err(EngineProbeStatus::Exited); }
     // A verified first-party row must not wait for the optional site tests.
     if let Some(row) = measured.as_ref() { stage_variant_result(progress, id, Some(row)).await; }
-    if measured.as_ref().is_some_and(|r| r["ok"].as_bool() == Some(true)) {
+    if verified && !child_exited {
         if let Some(sites) = site_round { sites.route(id, port, true).await; }
     }
-    measured
+    measured.ok_or(EngineProbeStatus::NoMeasurement)
 }
 
 // Optional, explicitly requested website HTML checks. The measured samples
@@ -990,6 +1030,9 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     let empty = Vec::new();
     let vs = plan["variants"].as_array().unwrap_or(&empty);
     let engs = plan["engines"].as_array().unwrap_or(&empty);
+    if manual && !engs.iter().any(|e| e["kind"].as_str() == Some("trusttunnel")) {
+        report_pegasus_status(EngineProbeStatus::OmittedFromPlan);
+    }
     if vs.is_empty() && engs.is_empty() { skip("empty_plan"); return Err("empty_plan"); }
     let variant_plan = VariantPlan::new(&plan["urls"], manual);
     let deadline = Instant::now() + Duration::from_secs(if manual { 23 } else { 62 });
@@ -1010,6 +1053,10 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
     };
     let vrows = rows(vs, &mut known_ids);
     let erows = rows(engs, &mut known_ids);
+    let count_pegasus = |entries: &[Value]| entries.iter().filter(|e| e["kind"].as_str() == Some("trusttunnel")).count();
+    if manual && count_pegasus(&erows) < count_pegasus(engs) {
+        report_pegasus_status(EngineProbeStatus::InvalidPlan);
+    }
     let requested = vs.len() + engs.len();
 
     let mut xray = SidecarGuard { child: None, config: dir.join("probe-variants.json") };
@@ -1076,11 +1123,16 @@ async fn run_variant_round(app: &tauri::AppHandle, dir: &std::path::Path, token:
                 for item in erows.iter().skip(slot).step_by(ENGINE_WORKERS) {
                     let value = if Instant::now() < deadline {
                         engine_probe(app, dir, item, variant_plan, deadline, site_round, progress).await
-                    } else { None };
-                    if value.is_none() {
-                        if let Some(id) = probe_id(item) { stage_variant_result(progress, id, None).await; }
+                    } else { Err(EngineProbeStatus::NotScheduled) };
+                    match value {
+                        Ok(row) => measured.push(row),
+                        Err(status) => {
+                            if manual && item["kind"].as_str() == Some("trusttunnel") {
+                                report_pegasus_status(status);
+                            }
+                            if let Some(id) = probe_id(item) { stage_variant_result(progress, id, None).await; }
+                        }
                     }
-                    measured.extend(value);
                 }
                 measured
             }
