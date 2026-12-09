@@ -1,0 +1,49 @@
+name: Verify macOS updater signature
+on:
+  push:
+    branches:
+      - codex/macos-update-signature-214
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Fetch and verify the already published package before signing
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fS --retry 2 --max-time 150 'https://vpn.insellers.su/app/desktop/v/1.0.214/INSELLERS-VPN-mac.app.tar.gz' -o package.tar.gz
+          echo '6651b7fd03ccb9b2885e12d77e0966051aa72186dc377b865f328d741c660589  package.tar.gz' | sha256sum --check
+          npm install --ignore-scripts --prefix desktop
+      - name: Sign this exact digest with the existing desktop signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          test -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          echo '6651b7fd03ccb9b2885e12d77e0966051aa72186dc377b865f328d741c660589  package.tar.gz' | sha256sum --check
+          desktop/node_modules/.bin/tauri signer sign -k "$TAURI_SIGNING_PRIVATE_KEY" -p "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" package.tar.gz >/dev/null
+      - name: Fail unless the stable client trusts the signature
+        run: |
+          set -euo pipefail
+          python3 ops/deploy/verify_tauri_signature.py --config desktop/src-tauri/tauri.conf.json --file package.tar.gz --signature package.tar.gz.sig
+          sudo apt-get -qq update
+          sudo apt-get -qq install minisign
+          python3 -c 'import json,base64; print(base64.b64decode(json.load(open("desktop/src-tauri/tauri.conf.json"))["plugins"]["updater"]["pubkey"]).decode(),end="")' > stable.pub
+          base64 -d package.tar.gz.sig > package.minisign
+          minisign -Vm package.tar.gz -p stable.pub -x package.minisign -q
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-214-verified-signature
+          path: package.tar.gz.sig
+          if-no-files-found: error
+          retention-days: 3
