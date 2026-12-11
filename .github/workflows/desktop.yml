@@ -208,6 +208,7 @@ jobs:
           esac
           test "$("$PEGAS" --version | tr -d '\r')" = "trusttunnel_client 1.1.12"
       - name: Сборка (+ подпись обновлений)
+        if: runner.os != 'Windows'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -219,6 +220,26 @@ jobs:
           extra_args=()
           if [ -n "${PROTOCOL_CONFIG:-}" ]; then extra_args=(--config "$PROTOCOL_CONFIG"); fi
           npx tauri build ${{ matrix.args }} "${extra_args[@]}" 2>&1 | tee ../build-${{ matrix.os }}.log
+      - name: Build and sign Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $buildArgs = @('tauri', 'build', '--bundles', 'nsis')
+          if ($env:PROTOCOL_CONFIG) {
+            $buildArgs += @('--config', $env:PROTOCOL_CONFIG)
+          }
+          & npx.cmd @buildArgs 2>&1 | Tee-Object -FilePath ../build-windows-latest.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve Windows build diagnostics
+        if: failure() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-diagnostics
+          path: build-windows-latest.log
+          if-no-files-found: warn
       - name: Подпись распакованного .app.tar (дельта-обновления Mac, 27.09)
         # Приложение собирает новый .app.tar из своей базы и патча (~2 МБ вместо ~68 МБ) и проверяет ЭТУ подпись тем же
         # ключом Tauri. Не вышло - сборка не ломается: людям уйдёт только полный пакет, как раньше.
@@ -408,11 +429,13 @@ jobs:
           fi
           curl -fsS --retry 3 -X POST --data-binary @latest.json -H "Content-Type: application/json" \
             -H "X-CI-Key: $KEY" "https://vpn.insellers.su/api/ci/desktop-publish" | tee -a ../publish.log
-          echo "published $VER" | tee -a ../publish.log
-          # проверка: файлы из latest.json реально отдаются
-          python3 -c "import json;[print(v['url']) for v in json.load(open('latest.json'))['platforms'].values()]" | sort -u | while read u; do
-            echo "check $u -> $(curl -s -o /dev/null -w '%{http_code}' -I "$u")" | tee -a ../publish.log
+          manifest=$(curl -fsS --retry 4 -H 'Cache-Control: no-cache' "https://vpn.insellers.su/app/desktop/latest.json?verify=$VER")
+          jq -e --arg version "$VER" '.version == $version and
+            (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64") and has("linux-x86_64"))' <<<"$manifest" >/dev/null
+          jq -r '.platforms[].url' <<<"$manifest" | sort -u | while read -r url; do
+            curl -fsSI --retry 3 "$url" >/dev/null
           done
+          echo "published and verified $VER" | tee -a ../publish.log
       - name: Лог публикации → ci-logs
         if: always()
         env:
