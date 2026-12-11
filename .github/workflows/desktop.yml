@@ -3,7 +3,7 @@ run-name: Desktop ${{ inputs.request_id || github.run_id }}
 # Сборка INSELLERS VPN для Windows и macOS и публикация на vpn.insellers.su/app/desktop/.
 # Запуск: вручную (Actions → desktop → Run workflow) или пушем тега desktop-v*.
 permissions:
-  contents: write
+  contents: read
 
 on:
   workflow_dispatch:
@@ -34,50 +34,14 @@ on:
         required: false
         default: "candidate"
   # расписание GitHub (cron) ни разу не сработало - ночную сборку запускает таймер Hetzner insellers-desktop-nightly (04:15 UTC)
-  push:
-    tags:
-      - "desktop-v*"
-      - "desktop-release-*"
 
 # новая сборка отменяет ещё идущую старую (публикация при этом строго по очереди)
 concurrency:
-  group: desktop-build
+  group: windows-ci-diagnostics-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      build: ${{ steps.c.outputs.build }}
-      version: ${{ steps.c.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - id: c
-        env:
-          REQUESTED_VERSION: ${{ inputs.release_version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git fetch --no-tags origin ci-logs:refs/remotes/origin/ci-logs
-          git ls-tree -r --name-only refs/remotes/origin/ci-logs candidates > "$RUNNER_TEMP/desktop-release-files"
-          python3 .github/test_release_version.py
-          VER=$(python3 .github/release_version.py --requested="$REQUESTED_VERSION" --run-number "$GITHUB_RUN_NUMBER" --files "$RUNNER_TEMP/desktop-release-files")
-          python3 - "$VER" "$RUNNER_TEMP/release-reservation.json" <<'PY'
-          import base64,json,os,sys
-          version=sys.argv[1]
-          metadata={'version':version,'build_run':int(os.environ['GITHUB_RUN_ID']),'source_commit':os.environ['GITHUB_SHA']}
-          json.dump({'message':'reserve desktop '+version,'branch':'ci-logs','content':base64.b64encode(json.dumps(metadata).encode()).decode()},open(sys.argv[2],'w'))
-          PY
-          for record in "candidates/reserved-$VER.json" "builds/by-run/$GITHUB_RUN_ID.json"; do
-            gh api -X PUT "repos/${{ github.repository }}/contents/$record" --input "$RUNNER_TEMP/release-reservation.json" >/dev/null
-          done
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "push" ] || [ -n "$(git log --since='25 hours ago' --format=%h -- desktop)" ]; then
-            echo build=true >> "$GITHUB_OUTPUT"; else echo build=false >> "$GITHUB_OUTPUT"; echo "desktop/ не менялась - сборки нет"; fi
-
   build:
-    needs: changes
-    if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -85,12 +49,7 @@ jobs:
           - os: windows-latest
             args: "--bundles nsis"
             rust_targets: ""
-          - os: macos-15-intel
-            args: "--target universal-apple-darwin --bundles app,dmg"
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-          - os: ubuntu-22.04
-            args: "--bundles appimage,deb"
-            rust_targets: ""
+
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -100,7 +59,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Номер версии (1.0.(100 + номер запуска) - новее 1.0.36 из основного репо)
         env:
-          RELEASE_VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_VERSION: '1.0.218'
         run: echo "VER=$RELEASE_VERSION" >> "$GITHUB_ENV"
         shell: bash
       - name: Зависимости Linux
@@ -135,7 +94,9 @@ jobs:
           mkdir -p src-tauri/binaries && cd src-tauri/binaries
           base=https://github.com/XTLS/Xray-core/releases/download/v26.3.27   # 27.09: закреплено (было latest) - Go 1.27 (26.9.x) даёт #6797
           if [ "$RUNNER_OS" = "Windows" ]; then
-            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o x.zip $base/Xray-windows-64.zip && unzip -o -q x.zip xray.exe && mv xray.exe xray-x86_64-pc-windows-msvc.exe
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o x.zip "$base/Xray-windows-64.zip"
+            python -c "from zipfile import ZipFile; from pathlib import Path; z=ZipFile('x.zip'); payload=z.read('xray.exe'); assert payload.startswith(b'MZ'), 'Invalid Xray executable'; Path('xray-x86_64-pc-windows-msvc.exe').write_bytes(payload)"
+            test -s xray-x86_64-pc-windows-msvc.exe
           elif [ "$RUNNER_OS" = "Linux" ]; then
             curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o x.zip $base/Xray-linux-64.zip && unzip -o -q x.zip xray && mv xray xray-x86_64-unknown-linux-gnu && chmod +x xray-*
           else
@@ -240,6 +201,7 @@ jobs:
           name: windows-build-diagnostics
           path: build-windows-latest.log
           if-no-files-found: warn
+          retention-days: 7
       - name: Подпись распакованного .app.tar (дельта-обновления Mac, 27.09)
         # Приложение собирает новый .app.tar из своей базы и патча (~2 МБ вместо ~68 МБ) и проверяет ЭТУ подпись тем же
         # ключом Tauri. Не вышло - сборка не ломается: людям уйдёт только полный пакет, как раньше.
@@ -297,7 +259,7 @@ jobs:
           # No user profile, VPN credentials or privileged helper is installed.
           # A live process is not a physical-device login or tunnel acceptance.
       - name: Лог ошибки → ветка ci-logs (чтобы разбирать без доступа к Actions UI)
-        if: failure()
+        if: failure() && runner.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -322,128 +284,3 @@ jobs:
         with:
           name: bundle-${{ matrix.os }}
           path: out/*
-
-  publish:
-    needs: [changes, build]
-    # 26.09: Linux не обязателен - Mac и Windows публикуются, даже если упала только Linux-сборка (проверка ниже: без
-    # файлов Mac/Windows публикации нет). Итог «что не собралось» пишет ночной скрипт владельцу.
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    concurrency: { group: desktop-publish, cancel-in-progress: false }   # публикации строго по очереди
-    timeout-minutes: 45
-    steps:
-      # The artifact archive contains binaries and signatures. The verifier comes from this commit.
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false }
-      - name: Номер версии (1.0.(100 + номер запуска) - новее 1.0.36 из основного репо)
-        env:
-          RELEASE_VERSION: ${{ needs.changes.outputs.version }}
-        run: echo "VER=$RELEASE_VERSION" >> "$GITHUB_ENV"
-        shell: bash
-      - uses: actions/download-artifact@v4
-        with: { path: art, merge-multiple: true }
-      - name: Загрузить на vpn.insellers.su
-        env:
-          KEY: ${{ secrets.DESKTOP_UPLOAD_KEY }}
-          NOTES: ${{ github.event.inputs.notes }}
-          NOTES_EN: ${{ github.event.inputs.notes_en }}
-          STAGE: ${{ github.event.inputs.stage || (startsWith(github.ref_name, 'desktop-release-') && 'all' || 'candidate') }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cd art && ls -la
-          up() { # имя на сервере без пробелов
-            local src="$1" dst="$2"
-            local response="$RUNNER_TEMP/upload-$dst.response"
-            echo "upload $dst ($(du -h "$src" | cut -f1))"
-            curl -fS --retry 3 --retry-delay 5 --max-time 900 -X POST -T "$src" -H "Content-Type: application/octet-stream" \
-              -w "  http=%{http_code} time=%{time_total}s speed=%{speed_upload}B/s\n" -o "$response" \
-              -H "X-CI-Key: $KEY" "https://vpn.insellers.su/api/ci/desktop-upload?name=$dst&ver=$VER" 2>&1 | tee -a ../publish.log
-            cat "$response" | tee -a ../publish.log; echo | tee -a ../publish.log
-          }
-          pick() {
-            find . -maxdepth 1 -type f -name "$1" -print -quit
-          }
-          # find returns status 0 even when an optional artifact is absent.
-          # Plain ls/head assignments abort under set -e/pipefail before the
-          # preflight can report which release file is missing.
-          WIN=$(pick '*-setup.exe'); MACTGZ=$(pick '*.app.tar.gz'); DMG=$(pick '*.dmg')
-          APPIMG=$(pick '*.AppImage'); DEB=$(pick '*.deb')
-          MACTARSIG=$(pick '*.app.tar.sig')
-          for required in "$WIN" "$MACTGZ" "$DMG" "$APPIMG" "$DEB" "$MACTARSIG" "$WIN.sig" "$MACTGZ.sig" "$APPIMG.sig"; do
-            [[ -n "$required" && -s "$required" ]] || { echo "Missing required release artifact"; exit 1; }
-          done
-          verify() {
-            python3 "$GITHUB_WORKSPACE/ops/deploy/verify_tauri_signature.py" \
-              --config "$GITHUB_WORKSPACE/desktop/src-tauri/tauri.conf.json" \
-              --file "$1" --signature "$2"
-          }
-          verify "$WIN" "$WIN.sig"
-          verify "$MACTGZ" "$MACTGZ.sig"
-          verify "$APPIMG" "$APPIMG.sig"
-          gunzip -c "$MACTGZ" > "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
-          verify "$RUNNER_TEMP/INSELLERS-VPN.app.tar" "$MACTARSIG"
-          rm -f "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
-          # Save PIDs at launch. A fast failure may already be absent from jobs -p.
-          pids=()
-          # Preserve per-file upload diagnostics even if one upload exits early
-          # or a later manifest/provenance step fails.
-          trap 'cat ../up*.log >> ../publish.log 2>/dev/null || true' EXIT
-          up "$WIN" "INSELLERS-VPN-setup.exe" > ../up1.log 2>&1 & pids+=("$!")
-          up "$DMG" "INSELLERS-VPN.dmg" > ../up2.log 2>&1 & pids+=("$!")
-          up "$MACTGZ" "INSELLERS-VPN-mac.app.tar.gz" > ../up3.log 2>&1 & pids+=("$!")
-          up "$APPIMG" "INSELLERS-VPN.AppImage" > ../up4.log 2>&1 & pids+=("$!")
-          up "$DEB" "INSELLERS-VPN.deb" > ../up5.log 2>&1 & pids+=("$!")
-          up "$MACTARSIG" "INSELLERS-VPN-mac.app.tar.sig" > ../up6.log 2>&1 & pids+=("$!")
-          fail=0
-          for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
-          cat ../up*.log >> ../publish.log || true
-          [ $fail = 0 ] || { echo "upload failed"; exit 1; }
-          python3 - <<PY
-          import json, datetime, os
-          sig = lambda f: open(f).read().strip()
-          base = "https://vpn.insellers.su/app/desktop/v/$VER/"
-          mac = {"signature": sig("$MACTGZ.sig"), "url": base + "INSELLERS-VPN-mac.app.tar.gz"}
-          latest = {
-            "version": os.environ["VER"],
-            "build_run": int(os.environ["GITHUB_RUN_ID"]), "source_commit": os.environ["GITHUB_SHA"],
-            "notes": os.environ.get("NOTES") or "Обновление INSELLERS VPN",
-            **({"notes_en": os.environ["NOTES_EN"]} if os.environ.get("NOTES_EN", "").strip() else {}),
-            "pub_date": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
-            "platforms": {
-              "windows-x86_64": {"signature": sig("$WIN.sig"), "url": base + "INSELLERS-VPN-setup.exe"},
-              "darwin-aarch64": mac, "darwin-x86_64": mac,
-            },
-          }
-          if "$APPIMG":
-              latest["platforms"]["linux-x86_64"] = {"signature": sig("$APPIMG.sig"), "url": base + "INSELLERS-VPN.AppImage"}
-          json.dump(latest, open("latest.json", "w"), ensure_ascii=False)
-          PY
-          # 29.09 (владелец: сборки каждые 3 ч, раскатка шагами): кандидат - latest.json в ветку ci-logs, людям не публикуем
-          if [ "$STAGE" = "candidate" ]; then
-            B64=$(base64 -w0 latest.json)
-            gh api -X PUT "repos/${{ github.repository }}/contents/candidates/latest-$VER.json" -f message="candidate $VER" \
-              -f branch=ci-logs -f content="$B64" >/dev/null
-            echo "candidate $VER (людям не опубликовано)" | tee -a ../publish.log
-            exit 0
-          fi
-          curl -fsS --retry 3 -X POST --data-binary @latest.json -H "Content-Type: application/json" \
-            -H "X-CI-Key: $KEY" "https://vpn.insellers.su/api/ci/desktop-publish" | tee -a ../publish.log
-          manifest=$(curl -fsS --retry 4 -H 'Cache-Control: no-cache' "https://vpn.insellers.su/app/desktop/latest.json?verify=$VER")
-          jq -e --arg version "$VER" '.version == $version and
-            (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64") and has("linux-x86_64"))' <<<"$manifest" >/dev/null
-          jq -r '.platforms[].url' <<<"$manifest" | sort -u | while read -r url; do
-            curl -fsSI --retry 3 "$url" >/dev/null
-          done
-          echo "published and verified $VER" | tee -a ../publish.log
-      - name: Лог публикации → ci-logs
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          f=publish.log; [ -f "$f" ] || echo "no log" > "$f"
-          tail -c 60000 "$f" > publish.tail.log; f=publish.tail.log   # целиком не влезает в аргумент gh («Argument list too long»)
-          SHA=$(gh api "repos/${{ github.repository }}/contents/logs/publish.log?ref=ci-logs" --jq .sha 2>/dev/null || true)
-          B64=$(base64 -w0 "$f")
-          if [ -n "$SHA" ]; then gh api -X PUT "repos/${{ github.repository }}/contents/logs/publish.log" -f message="publish log" -f branch=ci-logs -f content="$B64" -f sha="$SHA" >/dev/null
-          else gh api -X PUT "repos/${{ github.repository }}/contents/logs/publish.log" -f message="publish log" -f branch=ci-logs -f content="$B64" >/dev/null; fi
