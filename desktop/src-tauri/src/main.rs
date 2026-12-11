@@ -119,28 +119,21 @@ pub fn guest_until() -> u64 { guest_load().map(|(_, u)| u).unwrap_or(0) }
 
 /// Настройки поведения на этом компьютере (prefs.json рядом с данными приложения).
 pub fn prefs() -> serde_json::Value {
-    let mut v = serde_json::json!({"autoconnect": true, "reconnect": true, "killswitch": false, "theme_light": false, "lang_en": false});
+    let mut v = serde_json::json!({"reconnect": true, "killswitch": false, "theme_light": false, "lang_en": false});
     if let Some(p) = data_path("prefs.json") {
         if let Ok(t) = std::fs::read_to_string(p) {
             if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(&t) {
-                for (k, x) in m { if x.is_boolean() { v[k] = x; } }
+                for (k, x) in m { if v.get(&k).is_some() && x.is_boolean() { v[k] = x; } }
             }
         }
     }
     v
 }
 pub fn pref(k: &str) -> bool { prefs()[k].as_bool().unwrap_or(false) }
-fn set_pref(app: &AppHandle, k: &str, val: bool) {
-    if !["autoconnect", "reconnect", "killswitch"].contains(&k) { return; }
+fn set_pref(k: &str, val: bool) {
+    if !["reconnect", "killswitch"].contains(&k) { return; }
     let mut v = prefs(); v[k] = serde_json::Value::Bool(val);
     if let Some(p) = data_path("prefs.json") { write_private(&p, &v.to_string()); }
-    if k == "autoconnect" { apply_autostart(app, val); }
-}
-/// Запуск вместе с системой — вместе с «Автоподключением».
-fn apply_autostart(app: &AppHandle, on: bool) {
-    use tauri_plugin_autostart::ManagerExt;
-    let m = app.autolaunch();
-    let _ = if on { m.enable() } else { m.disable() };
 }
 
 pub fn host_model() -> String {
@@ -701,7 +694,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
         .initialization_script(&init_script(&token, &version, &bridge_nonce))
         .initialization_script(&format!("window.__INS_V = {};", serde_json::to_string(&version).unwrap_or_default()))
         // 26.09: после перезагрузки страницы (обновление веб-части, заставка → сайт) она не знала, что VPN уже включён
-        // (состояние приходит только событиями) - и её «автоподключение» перезапускало рабочее подключение
+        // (состояние приходит только событиями) и это скрывало действующее подключение
         .on_page_load(move |w, p| {
             // 29.09: главное окно само ушло на чужой сайт (рекламный скрипт увёл всю страницу) - адрес во внешний браузер,
             // окно - обратно на приложение. iframe сюда не попадают (событие только главного окна).
@@ -958,7 +951,7 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
             }
         }
         "vpn_disconnect" => vpn_disconnect(app),
-        "set_pref" => set_pref(&app, arg["key"].as_str().unwrap_or_default(), arg["value"].as_bool().unwrap_or(false)),
+        "set_pref" => set_pref( arg["key"].as_str().unwrap_or_default(), arg["value"].as_bool().unwrap_or(false)),
         // 02.10 (владелец): тема страницы - фон окна и заставка под неё (запоминается в prefs.json)
         // 02.10 (владелец): язык страницы - заставка на нём при следующем запуске (prefs.json)
         "set_lang" => {
@@ -1294,7 +1287,6 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
                     let (bc, v) = (bytes.clone(), update.version.clone());
                     let _ = tauri::async_runtime::spawn_blocking(move || upd::delta::save_base_from_tgz(&bc, &v)).await;
                 }
-                if was_on { if let Some(p) = data_path("resume") { let _ = std::fs::write(p, "1"); } }
                 emit(ui.installed());
                 vpn::stop(&app);
                 app.restart();
@@ -1360,27 +1352,13 @@ fn main() {
             start_watchdog(app.handle().clone());
             start_power(app.handle().clone());
             if let Err(e) = setup_tray(app) { remote_log("tray.error", serde_json::json!({"err": e.to_string()})); }
-            apply_autostart(app.handle(), pref("autoconnect"));
-            // VPN был включён до обновления — включаем снова, даже без автоподключения
-            let resume = data_path("resume").map(|p| { let e = p.exists(); let _ = std::fs::remove_file(&p); e }).unwrap_or(false);
-            let will_autoconnect = (pref("autoconnect") || resume) && !load_token().is_empty();
-            // прошлый сеанс оборвался — убрать свой прокси и Xray (при автоподключении это делает сам запуск)
-            if !will_autoconnect { std::thread::spawn(vpn::cleanup_stale); }
-            if will_autoconnect {
-                let h = app.handle().clone();
-                // После перезагрузки интернета часто ещё нет (Wi-Fi/раздача поднимаются позже) —
-                // ждём, пока сервер ответит (до 10 минут), и только тогда подключаемся.
-                tauri::async_runtime::spawn(async move {
-                    tokio_sleep(3).await;
-                    let c = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build();
-                    for _ in 0..150 {
-                        let ok = match &c { Ok(c) => c.get(format!("{BASE}/app/desktop/latest.json")).send().await.is_ok(), Err(_) => true };
-                        if ok { break; }
-                        tokio_sleep(4).await;
-                    }
-                    if !vpn_running(&h) { telemetry::set_trigger("startup"); let _ = vpn_connect_mode(h, false).await; }   // человек мог уже подключиться сам
-                });
+            // Disable login entries left by older builds. Launching the app never starts a VPN.
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let _ = app.handle().autolaunch().disable();
             }
+            if let Some(p) = data_path("resume") { let _ = std::fs::remove_file(p); }
+            std::thread::spawn(vpn::cleanup_stale);
             let h = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio_sleep(8).await; // дать странице загрузиться
