@@ -1,0 +1,124 @@
+name: publish mac desktop
+
+on:
+  workflow_run:
+    workflows: ["desktop"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: desktop-publish-macos
+  cancel-in-progress: false
+
+jobs:
+  publish-mac:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'desktop-release-') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Validate successful macOS build in failed matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ github.event.workflow_run.id }}
+          BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN")
+          test "$(jq -r .status <<<"$run")" = "completed"
+          test "$(jq -r .head_sha <<<"$run")" = "$BUILD_SHA"
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs?per_page=100")
+          jq -e '.jobs | any(.name | startswith("build (macos-")) and .conclusion == "success"' <<<"$jobs" >/dev/null
+          identity=$(gh api "repos/$GITHUB_REPOSITORY/contents/builds/by-run/$BUILD_RUN.json?ref=ci-logs" --jq .content | tr -d '\n' | base64 -d)
+          jq -e --arg sha "$BUILD_SHA" --argjson run "$BUILD_RUN" \
+            '.source_commit == $sha and .build_run == $run and (.version | test("^1\\.0\\.[0-9]{1,6}$"))' \
+            <<<"$identity" >/dev/null
+          jq -r .version <<<"$identity" > "$RUNNER_TEMP/desktop-version"
+
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          pattern: bundle-macos-15-intel
+          path: artifacts
+
+      - name: Verify macOS packages and updater signatures
+        run: |
+          set -euo pipefail
+          version=$(cat "$RUNNER_TEMP/desktop-version")
+          mac=$(find artifacts -type f -name '*.app.tar.gz' -print -quit)
+          test -n "$mac" && test -s "$mac" && test -s "$mac.sig"
+          tarsig=$(find artifacts -type f -name '*.app.tar.sig' -print -quit)
+          dmg=$(find artifacts -type f -name '*.dmg' -print -quit)
+          test -n "$tarsig" && test -s "$tarsig"
+          test -n "$dmg" && test -s "$dmg"
+          python3 ops/deploy/verify_tauri_signature.py \
+            --config desktop/src-tauri/tauri.conf.json --file "$mac" --signature "$mac.sig"
+          gunzip -c "$mac" > "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
+          python3 ops/deploy/verify_tauri_signature.py \
+            --config desktop/src-tauri/tauri.conf.json \
+            --file "$RUNNER_TEMP/INSELLERS-VPN.app.tar" --signature "$tarsig"
+          printf '%s\n' "$mac" "$tarsig" "$dmg" > "$RUNNER_TEMP/mac-files"
+          printf '%s\n' "$version" "$(sha256sum "$mac" | cut -d' ' -f1)" "$(stat -c %s "$mac")" \
+            "$(sha256sum "$dmg" | cut -d' ' -f1)" "$(stat -c %s "$dmg")" > "$RUNNER_TEMP/mac-hashes"
+
+      - name: Upload immutable macOS artifacts and publish Mac channel
+        env:
+          DESKTOP_UPLOAD_KEY: ${{ secrets.DESKTOP_UPLOAD_KEY }}
+          BUILD_RUN: ${{ github.event.workflow_run.id }}
+          BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          version=$(cat "$RUNNER_TEMP/desktop-version")
+          mapfile -t files < "$RUNNER_TEMP/mac-files"
+          mac=${files[0]}; tarsig=${files[1]}; dmg=${files[2]}
+          upload() {
+            curl -fsS --retry 3 --retry-delay 5 --max-time 900 -X POST -T "$1" \
+              -H 'Content-Type: application/octet-stream' -H "X-CI-Key: $DESKTOP_UPLOAD_KEY" \
+              "https://vpn.insellers.su/api/ci/desktop-upload?name=$2&ver=$version"
+          }
+          upload "$mac" "INSELLERS-VPN-mac.app.tar.gz"
+          upload "$tarsig" "INSELLERS-VPN-mac.app.tar.sig"
+          upload "$dmg" "INSELLERS-VPN.dmg"
+          base="https://vpn.insellers.su/app/desktop/v/$version"
+          for name in INSELLERS-VPN-mac.app.tar.gz INSELLERS-VPN-mac.app.tar.sig INSELLERS-VPN.dmg; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' -I "$base/$name")" = 200
+          done
+          signature=$(cat "$mac.sig")
+          jq -n \
+            --arg version "$version" \
+            --argjson run "$BUILD_RUN" \
+            --arg sha "$BUILD_SHA" \
+            --arg signature "$signature" \
+            --arg url "$base/INSELLERS-VPN-mac.app.tar.gz" \
+            --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{
+              version: $version,
+              build_run: $run,
+              source_commit: $sha,
+              notes: "Улучшено отображение этапов обновления",
+              pub_date: $now,
+              platforms: {
+                "darwin-aarch64": {signature: $signature, url: $url},
+                "darwin-x86_64": {signature: $signature, url: $url}
+              }
+            }' > "$RUNNER_TEMP/latest-mac.json"
+          response=$(curl -fsS --retry 3 -X POST --data-binary @"$RUNNER_TEMP/latest-mac.json" \
+            -H 'Content-Type: application/json' -H "X-CI-Key: $DESKTOP_UPLOAD_KEY" \
+            'https://vpn.insellers.su/api/ci/desktop-publish')
+          jq -e --arg version "$version" '.ok == true and .version == $version and .channel == "macos-v1"' <<<"$response" >/dev/null
+          live=$(curl -fsS -H 'X-Insellers-Desktop-Channel: macos-v1' \
+            'https://vpn.insellers.su/app/desktop/latest.json')
+          jq -e --arg version "$version" '.version == $version' <<<"$live" >/dev/null
+          printf 'published macOS %s from run %s\n' "$version" "$BUILD_RUN"
+          cat "$RUNNER_TEMP/mac-hashes"
