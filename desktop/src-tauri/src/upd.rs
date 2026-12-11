@@ -11,6 +11,124 @@ use std::time::{Duration, Instant};
 pub static BUSY: AtomicBool = AtomicBool::new(false);
 pub static PCT: AtomicU64 = AtomicU64::new(0);
 
+/// Событие загрузки для страницы. Процент страница вычисляет сама из `received/total`
+/// (`progress::percent`), когда полный размер известен; иначе показывает счётчик байтов.
+#[derive(Debug, Clone, Copy)]
+pub enum DownloadEvent {
+    Waiting { attempt: u32, via_tunnel: bool },
+    Bytes { received: u64, total: Option<u64> },
+    Finished { received: u64 },
+}
+
+/// Машина честных стадий обновления: wait -> download -> verify -> install -> install_success.
+/// 2026-12-10 (Mac: экран висел на «0%», до первого байта не было понятно, что происходит):
+/// до первого байта - «Ожидаем ответа»; процент - только при известном размере; иначе - байты.
+/// После ошибки «успешные» стадии гасятся до новой попытки (`wait`).
+pub mod progress {
+    use serde_json::{json, Value};
+
+    /// Процент при известном полном размере: 0..99 во время загрузки (100 - только после проверки).
+    pub fn percent(received: u64, total: Option<u64>) -> Option<u64> {
+        total.filter(|t| *t > 0).map(|t| (received.saturating_mul(100) / t).min(99))
+    }
+
+    /// Полезная нагрузка события `ins:update-progress` для страницы.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Progress {
+        pub stage: &'static str,
+        pub pct: Option<u64>,
+        pub bytes: Option<u64>,
+        pub total: Option<u64>,
+        pub msg: Option<String>,
+    }
+
+    impl Progress {
+        pub fn new(stage: &'static str) -> Self {
+            Self { stage, pct: None, bytes: None, total: None, msg: None }
+        }
+        pub fn with_msg(mut self, m: impl Into<String>) -> Self { self.msg = Some(m.into()); self }
+        pub fn with_pct(mut self, p: Option<u64>) -> Self { self.pct = p; self }
+        pub fn with_bytes(mut self, b: u64, t: Option<u64>) -> Self { self.bytes = Some(b); self.total = t; self }
+        pub fn to_json(&self) -> Value {
+            json!({"stage": self.stage, "pct": self.pct, "bytes": self.bytes, "total": self.total, "msg": self.msg})
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct UpdateUi {
+        pub stage: &'static str,
+        pub received: u64,
+        pub total: Option<u64>,
+        pub error: Option<String>,
+        failed: bool,
+    }
+
+    impl UpdateUi {
+        pub fn new() -> Self {
+            Self { stage: "idle", received: 0, total: None, error: None, failed: false }
+        }
+
+        /// Начало или повтор попытки. attempt - номер (0 = первая), via_tunnel - докачка через вход проверки ядра.
+        pub fn wait(&mut self, attempt: u32, via_tunnel: bool, received: u64) -> Progress {
+            self.failed = false;
+            self.stage = "wait";
+            self.received = self.received.max(received);
+            let base = if attempt == 0 { "Ожидаем ответа…".to_string() }
+                       else { format!("Ожидаем ответа… (попытка {})", attempt + 1) };
+            let msg = if via_tunnel { format!("{base} через туннель") } else { base };
+            Progress::new("wait").with_msg(msg).with_bytes(self.received, self.total)
+        }
+
+        /// Получены байты. Процент выдаётся только при известном размере, счётчик не откатывается.
+        pub fn download(&mut self, received: u64, total: Option<u64>) -> Progress {
+            if self.failed { return self.repeat_error(); }
+            self.stage = "download";
+            self.received = self.received.max(received);
+            if total.is_some() { self.total = total; }
+            let pct = percent(self.received, self.total);
+            Progress::new("download").with_pct(pct).with_bytes(self.received, self.total)
+        }
+
+        /// Проверка подписи. checked=true - подпись уже проверена внутри дельта-обновления.
+        pub fn verify(&mut self, checked: bool) -> Progress {
+            if self.failed { return self.repeat_error(); }
+            self.stage = "verify";
+            let msg = if checked { "Подпись проверена" } else { "Проверяем подпись…" };
+            Progress::new("verify").with_msg(msg)
+        }
+
+        pub fn install(&mut self, bytes: u64) -> Progress {
+            if self.failed { return self.repeat_error(); }
+            self.stage = "install";
+            Progress::new("install").with_msg("Устанавливаем…").with_bytes(bytes, self.total)
+        }
+
+        pub fn installed(&mut self) -> Progress {
+            if self.failed { return self.repeat_error(); }
+            self.stage = "install_success";
+            Progress::new("install_success").with_msg("Обновлено")
+        }
+
+        /// Честная ошибка с причиной; причина запоминается до следующего `wait`.
+        pub fn error(&mut self, msg: &str) -> Progress {
+            if self.error.is_none() { self.error = Some(msg.chars().take(240).collect()); }
+            self.failed = true;
+            self.stage = "error";
+            self.repeat_error()
+        }
+
+        /// Служебное сообщение без смены стадии (например, «Загрузка уже идёт» при повторном нажатии).
+        pub fn note(&mut self, msg: &str) -> Progress {
+            let stage = if self.stage == "idle" { "wait" } else { self.stage };
+            Progress::new(stage).with_msg(msg)
+        }
+
+        fn repeat_error(&self) -> Progress {
+            Progress::new("error").with_msg(self.error.clone().unwrap_or_else(|| "Ошибка обновления".into()))
+        }
+    }
+}
+
 pub struct BusyGuard;
 impl Drop for BusyGuard {
     fn drop(&mut self) { BUSY.store(false, Ordering::SeqCst); PCT.store(0, Ordering::SeqCst); }
@@ -45,11 +163,12 @@ pub(crate) fn phys_rx(nets: &mut sysinfo::Networks) -> u64 {
     }).map(|(_, d)| d.received()).sum()
 }
 
-/// Скачать файл обновления. `progress(pct)` - 0..100.
+/// Скачать файл обновления. `progress` получает события: ожидание ответа перед каждым запросом,
+/// полученные байты (процент считает страница из `received/total`, если размер известен) и завершение.
 /// 26.09 ночь (владелец): полная скорость, пока человек сетью не пользуется; 40% канала - только когда кроме нас идёт заметный
 /// трафик (> 50 КБ/с по физическим интерфейсам). Напрямую медленнее ~500 КБ/с (замер за первые 6 с) или обрыв - сразу через
 /// туннель (если VPN включён), с докачкой с того же места. Цель - ~100 МБ за 1-2 минуты.
-pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(u64)) -> Result<Vec<u8>, String> {
+pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(DownloadEvent)) -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut total: Option<u64> = None;
     let mut via_tunnel = false;
@@ -69,6 +188,7 @@ pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(u64)) ->
         let c = client(via_tunnel)?;
         let mut req = c.get(url).header("Accept", "application/octet-stream");
         if !buf.is_empty() { req = req.header("Range", format!("bytes={}-", buf.len())); }
+        progress(DownloadEvent::Waiting { attempt, via_tunnel });
         let mut resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -104,8 +224,9 @@ pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(u64)) ->
                     win_ours += ch.len() as u64;
                     if let Some(t) = total { if t > 0 {
                         let p = (buf.len() as u64 * 100 / t).min(99);
-                        if p != PCT.load(Ordering::SeqCst) { PCT.store(p, Ordering::SeqCst); progress(p); }
+                        if p != PCT.load(Ordering::SeqCst) { PCT.store(p, Ordering::SeqCst); }
                     } }
+                    progress(DownloadEvent::Bytes { received: buf.len() as u64, total });
                     let el = t0.elapsed().as_secs_f64();
                     let got = (buf.len() - start_len) as f64;
                     // раз в секунду: наша скорость и чужой трафик
@@ -130,7 +251,10 @@ pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(u64)) ->
                     }
                 }
                 Ok(None) => {
-                    if total.map(|t| buf.len() as u64 >= t).unwrap_or(true) { return Ok(buf); }
+                    if total.map(|t| buf.len() as u64 >= t).unwrap_or(true) {
+                        progress(DownloadEvent::Finished { received: buf.len() as u64 });
+                        return Ok(buf);
+                    }
                     last_err = "оборвалось".into();
                     break;
                 }
@@ -203,7 +327,7 @@ pub mod delta {
     }
 
     /// Готовый к установке .app.tar.gz, собранный из базы и патча (подпись проверена), или None - качать полный.
-    pub async fn try_update(download_url: &str, pubkey: &str, tunnel_ok: bool, progress: impl FnMut(u64)) -> Option<Vec<u8>> {
+    pub async fn try_update(download_url: &str, pubkey: &str, tunnel_ok: bool, progress: impl FnMut(super::DownloadEvent)) -> Option<Vec<u8>> {
         let t0 = std::time::Instant::now();
         let (base_ver, base_sha, base_tar) = tauri::async_runtime::spawn_blocking(load_base).await.ok()??;
         let dir = download_url.rsplit_once('/')?.0;

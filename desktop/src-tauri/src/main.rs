@@ -1225,40 +1225,63 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
                 // после перезапуска VPN включится сам, если был включён
                 let was_on = vpn_running(&app);
                 let w = app.get_webview_window("main");
-                let emit = |pct: u64, stage: &str| {
+                // 2026-12-10 (Mac: «0%» и непонятные стадии): события строит машина честных стадий (upd::progress) -
+                // ожидание ответа, байты/процент только при известном размере, отдельно проверка подписи и установка,
+                // ошибка всегда с причиной.
+                let emit = |p: upd::progress::Progress| {
                     if let Some(w) = &w {
-                        let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:update-progress',{{detail:{{pct:{pct},stage:'{stage}'}}}}))"));
+                        let s = serde_json::to_string(&p.to_json()).unwrap_or_default();
+                        let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:update-progress',{{detail:{s}}}))"));
                     }
                 };
                 // 26.09 ночь: одна загрузка за раз - повторный запрос только показывает прогресс текущей (upd.rs)
                 if upd::BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    emit(upd::PCT.load(std::sync::atomic::Ordering::SeqCst), "download");
+                    let mut ui = upd::progress::UpdateUi::new();
+                    emit(ui.note("Загрузка уже идёт — показываем её прогресс"));
                     return Ok(true);
                 }
                 let _busy = upd::BusyGuard;
+                let mut ui = upd::progress::UpdateUi::new();
+                let short = |e: String| e.chars().take(200).collect::<String>();
                 remote_log("update.download", serde_json::json!({"v": update.version}));
-                emit(0, "download");
+                emit(ui.wait(0, false, 0));
                 let pubkey = app.config().plugins.0.get("updater").and_then(|u| u.get("pubkey")).and_then(|k| k.as_str()).unwrap_or("").to_string();
+                let on_event = |ui: &mut upd::progress::UpdateUi, ev: upd::DownloadEvent| match ev {
+                    upd::DownloadEvent::Waiting { attempt, via_tunnel } => emit(ui.wait(attempt, via_tunnel, ui.received)),
+                    upd::DownloadEvent::Bytes { received, total } => emit(ui.download(received, total)),
+                    upd::DownloadEvent::Finished { received } => emit(ui.download(received, ui.total)),
+                };
                 // 27.09 (п.17): Mac - сначала дельта (патч ~2 МБ от установленной версии, подпись tar проверена внутри)
                 #[cfg(target_os = "macos")]
-                let delta = upd::delta::try_update(update.download_url.as_str(), &pubkey, was_on, |p| emit(p, "download")).await;
+                let delta = upd::delta::try_update(update.download_url.as_str(), &pubkey, was_on, |ev| on_event(&mut ui, ev)).await;
                 #[cfg(not(target_os = "macos"))]
                 let delta: Option<Vec<u8>> = None;
-                let bytes = if let Some(b) = delta { b } else {
-                    let b = match upd::fetch(update.download_url.as_str(), was_on, |p| emit(p, "download")).await {
+                let bytes = if let Some(b) = delta {
+                    // дельта уже проверила подпись распакованного tar внутри try_update
+                    emit(ui.verify(true));
+                    b
+                } else {
+                    let b = match upd::fetch(update.download_url.as_str(), was_on, |ev| on_event(&mut ui, ev)).await {
                         Ok(b) => b,
-                        Err(e) => { emit(0, "error"); remote_log("update.fail", serde_json::json!({"err": e})); return Err(e); }
+                        Err(e) => {
+                            emit(ui.error(&format!("Не удалось скачать обновление: {}", short(e.clone()))));
+                            remote_log("update.fail", serde_json::json!({"err": e}));
+                            return Err(e);
+                        }
                     };
+                    emit(ui.verify(false));
                     if let Err(e) = upd::verify(&b, &update.signature, &pubkey) {
-                        emit(0, "error"); remote_log("update.fail", serde_json::json!({"err": e})); return Err(e);
+                        emit(ui.error(&format!("Проверка подписи не прошла: {}", short(e.clone()))));
+                        remote_log("update.fail", serde_json::json!({"err": e}));
+                        return Err(e);
                     }
                     b
                 };
-                emit(100, "install");
+                emit(ui.install(bytes.len() as u64));
                 if let Err(e) = update.install(&bytes) {
                     // причина сбоя установки нужна в журнале - раньше терялась (видели только «error 0»)
                     remote_log("update.install_fail", serde_json::json!({"err": e.to_string()}));
-                    emit(0, "error");
+                    emit(ui.error(&format!("Установка не удалась: {}", short(e.to_string()))));
                     return Err(e.to_string());
                 }
                 // база для следующего дельта-обновления — только после успешной установки этой версии
@@ -1268,6 +1291,7 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
                     let _ = tauri::async_runtime::spawn_blocking(move || upd::delta::save_base_from_tgz(&bc, &v)).await;
                 }
                 if was_on { if let Some(p) = data_path("resume") { let _ = std::fs::write(p, "1"); } }
+                emit(ui.installed());
                 vpn::stop(&app);
                 app.restart();
             }
