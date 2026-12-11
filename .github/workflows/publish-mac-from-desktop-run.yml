@@ -38,7 +38,7 @@ jobs:
           test "$(jq -r .status <<<"$run")" = "completed"
           test "$(jq -r .head_sha <<<"$run")" = "$BUILD_SHA"
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs?per_page=100")
-          jq -e '.jobs | any(.name | startswith("build (macos-")) and .conclusion == "success"' <<<"$jobs" >/dev/null
+          jq -e '.jobs | any((.name | startswith("build (macos-")) and .conclusion == "success")' <<<"$jobs" >/dev/null
           identity=$(gh api "repos/$GITHUB_REPOSITORY/contents/builds/by-run/$BUILD_RUN.json?ref=ci-logs" --jq .content | tr -d '\n' | base64 -d)
           jq -e --arg sha "$BUILD_SHA" --argjson run "$BUILD_RUN" \
             '.source_commit == $sha and .build_run == $run and (.version | test("^1\\.0\\.[0-9]{1,6}$"))' \
