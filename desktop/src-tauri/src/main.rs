@@ -1198,6 +1198,10 @@ async fn updater_check(app: &AppHandle, via_tunnel: bool) -> Result<Option<tauri
     let tok = load_token();
     let mut b = app.updater_builder().timeout(Duration::from_secs(if via_tunnel { 25 } else { 12 }));
     if !tok.is_empty() { b = b.header("X-App-Token", tok).map_err(|e| e.to_string())?; }
+    // macOS is published independently from a partial Windows/Linux matrix.
+    // Select its manifest here; the global channel must remain untouched.
+    #[cfg(target_os = "macos")]
+    { b = b.header("X-Insellers-Desktop-Channel", "macos-v1").map_err(|e| e.to_string())?; }
     if via_tunnel {
         if let Ok(u) = url::Url::parse(&format!("http://127.0.0.1:{}", vpn::PROBE_PORT)) { b = b.proxy(u); }
     }
