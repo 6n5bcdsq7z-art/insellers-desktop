@@ -515,6 +515,28 @@ pub fn variants_due(dir: &std::path::Path) -> bool {
     last == 0 || now < last || now - last >= every * 3600_000
 }
 
+async fn site_checks(port: u16, socks: bool, job: u64) -> (Value, Value) {
+    if job == 0 { return (Value::Null, Value::Null); }
+    async fn check(port: u16, socks: bool, url: &str) -> bool {
+        let scheme = if socks { "socks5h" } else { "http" };
+        let Ok(proxy) = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) else { return false };
+        let Ok(client) = reqwest::Client::builder().proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build() else { return false };
+        let Ok(mut response) = client.get(url).send().await else { return false };
+        response.status().is_success() && matches!(response.chunk().await, Ok(Some(b)) if !b.is_empty())
+    }
+    async fn timed(port: u16, socks: bool, url: &str) -> (bool, u64) {
+        let start = Instant::now();
+        (check(port, socks, url).await, start.elapsed().as_millis().max(1) as u64)
+    }
+    let (tg, wa, yt) = tokio::join!(
+        timed(port, socks, "https://telegram.org/"),
+        timed(port, socks, "https://www.whatsapp.com/"),
+        timed(port, socks, "https://www.youtube.com/")
+    );
+    (json!({"tg":tg.0,"wa":wa.0,"yt":yt.0}), json!({"tg":tg.1,"wa":wa.1,"yt":yt.1}))
+}
+
 async fn get_via(port: u16, url: &str, max: usize, secs: u64, socks: bool) -> (u64, usize, String) {
     let t0 = Instant::now();
     let scheme = if socks { "socks5h" } else { "http" };
@@ -631,11 +653,13 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
     let lat = urls["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
     let big = urls["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
     let want = 65536usize;
+    let job = urls["site_job"].as_u64().unwrap_or(0);
+    let (sites, site_ms) = site_checks(port, true, job).await;
     let (hs, _, e1) = get_via(port, &lat, 1024, 10, true).await;
     if !e1.is_empty() {
         let cls = fclass("tls", &e1);
         let _ = child.kill();
-        return json!({"id": id, "kind": kind, "ok": false, "err": e1, "hs_ms": hs, "bytes": 0, "want_bytes": want,
+        return json!({"id": id, "kind": kind, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs, "bytes": 0, "want_bytes": want,
                       "failure_class": cls});
     }
     let (ms, got, e2) = get_via(port, &big, want, 15, true).await;
@@ -643,6 +667,7 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
     let ok = e2.is_empty() && got >= want;
     let mut r = json!({"id": id, "kind": kind, "ok": ok, "hs_ms": hs, "ms": ms,
                        "kb": ((got as f64) / 102.4).round() / 10.0, "bytes": got, "want_bytes": want});
+    r["sites"] = sites; r["site_ms"] = site_ms;
     if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
     if ok {
         r["failure_class"] = json!("NONE");
@@ -676,7 +701,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
     let base = sub.split('?').next().unwrap_or("").to_string();
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
-    let plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1")).send().await {
+    let mut plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1")).send().await {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
         _ => { skip("no_plan"); return Err("no_plan"); }
     };
@@ -686,6 +711,15 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
     let path = dir.join("probe-variants.json");
     if !crate::private_file::write_private(&path, &plan["config"].to_string()) { skip("write_config"); return Err("write_config"); }
+    let job = match direct.post(format!("{}/api/app/site-check", crate::BASE))
+        .header("X-Hwid", format!("ins-{}", crate::install_id()))
+        .header("X-App-Token", &token).timeout(Duration::from_secs(3)).send().await {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_default()["job"].as_u64().unwrap_or(0),
+        _ => 0,
+    };
+    if !plan["urls"].is_object() { plan["urls"] = json!({}); }
+    plan["urls"]["site_job"] = json!(job);
+    if job > 0 { plan["urls"]["big"] = json!("https://vpn.insellers.su/probe/128k"); }
     let ps = path.to_string_lossy().to_string();
     let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
         Ok(x) => x,
@@ -699,20 +733,23 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     for v in vs {
         let id = v["id"].as_str().unwrap_or("").to_string();
         let p = v["port"].as_u64().unwrap_or(0) as u16;
+        let (sites, site_ms) = site_checks(p, false, job).await;
         let (hs, _, e1) = get_via(p, &lat, 1024, 10, false).await;
-        if !e1.is_empty() { out.push(json!({"id": id, "ok": false, "err": e1, "hs_ms": hs})); continue; }
+        if !e1.is_empty() { out.push(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs})); continue; }
         let (rtt, _, e2) = get_via(p, &lat, 1024, 10, false).await;
         if !e2.is_empty() {
-            out.push(json!({"id": id, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
+            out.push(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
             continue;
         }
         let (ms, got, e3) = get_via(p, &big, want, 15, false).await;
         let ok = e3.is_empty() && got >= want;
-        let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "kb": ((got as f64) / 102.4).round() / 10.0});
+        let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "bytes": got, "want_bytes": want, "kb": ((got as f64) / 102.4).round() / 10.0});
         if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
         if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
+        r["sites"] = sites; r["site_ms"] = site_ms;
         out.push(r);
     }
+    for result in &mut out { result["site_job"] = json!(job); }
     let _ = child.kill();
     drop(rx);
     let _ = std::fs::remove_file(&path);
@@ -728,7 +765,8 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let mut uploaded = st == "200";
     let engs = plan["engines"].as_array().cloned().unwrap_or_default();
     if !engs.is_empty() {
-        let eout = engines_round(app, dir, &engs, &plan["urls"]).await;
+        let mut eout = engines_round(app, dir, &engs, &plan["urls"]).await;
+        for result in &mut eout { result["site_job"] = json!(job); }
         if !eout.is_empty() {
             let n_e = eout.len();
             let passed_e = eout.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
