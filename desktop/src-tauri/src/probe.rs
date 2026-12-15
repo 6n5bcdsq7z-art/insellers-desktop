@@ -515,8 +515,8 @@ pub fn variants_due(dir: &std::path::Path) -> bool {
     last == 0 || now < last || now - last >= every * 3600_000
 }
 
-async fn site_checks(port: u16, socks: bool, job: u64) -> (Value, Value) {
-    if job == 0 { return (Value::Null, Value::Null); }
+async fn site_checks(port: u16, socks: bool, enabled: bool) -> (Value, Value) {
+    if !enabled { return (Value::Null, Value::Null); }
     async fn check(port: u16, socks: bool, url: &str) -> bool {
         let scheme = if socks { "socks5h" } else { "http" };
         let Ok(proxy) = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) else { return false };
@@ -653,8 +653,7 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
     let lat = urls["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
     let big = urls["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
     let want = 65536usize;
-    let job = urls["site_job"].as_u64().unwrap_or(0);
-    let (sites, site_ms) = site_checks(port, true, job).await;
+    let (sites, site_ms) = site_checks(port, true, urls["check_sites"].as_bool().unwrap_or(false)).await;
     let (hs, _, e1) = get_via(port, &lat, 1024, 10, true).await;
     if !e1.is_empty() {
         let cls = fclass("tls", &e1);
@@ -679,7 +678,7 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
 }
 
 
-pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String) -> Result<(), &'static str> {
+pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
 
@@ -695,7 +694,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
     if token.is_empty() { skip("no_token"); return Err("no_token"); }
     if low_power() || battery_low() { skip("power"); return Err("power"); }
-    if user_busy().await { skip("user_busy"); return Err("user_busy"); }
+    if !manual && user_busy().await { skip("user_busy"); return Err("user_busy"); }
     let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
     let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
@@ -719,7 +718,8 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     };
     if !plan["urls"].is_object() { plan["urls"] = json!({}); }
     plan["urls"]["site_job"] = json!(job);
-    if job > 0 { plan["urls"]["big"] = json!("https://vpn.insellers.su/probe/128k"); }
+    plan["urls"]["check_sites"] = json!(manual || job > 0);
+    if manual || job > 0 { plan["urls"]["big"] = json!("https://vpn.insellers.su/probe/128k"); }
     let ps = path.to_string_lossy().to_string();
     let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
         Ok(x) => x,
@@ -730,16 +730,18 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
     let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
     let mut out = Vec::new();
-    for v in vs {
+    // Bound simultaneous routes, including the three HTTPS requests per route.
+    let measure = |v: Option<Value>| async {
+        let v = v?;
         let id = v["id"].as_str().unwrap_or("").to_string();
         let p = v["port"].as_u64().unwrap_or(0) as u16;
-        let (sites, site_ms) = site_checks(p, false, job).await;
+        let (sites, site_ms) = site_checks(p, false, manual || job > 0).await;
         let (hs, _, e1) = get_via(p, &lat, 1024, 10, false).await;
-        if !e1.is_empty() { out.push(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs})); continue; }
+        if !e1.is_empty() { return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs})); }
         let (rtt, _, e2) = get_via(p, &lat, 1024, 10, false).await;
         if !e2.is_empty() {
-            out.push(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
-            continue;
+            return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
+
         }
         let (ms, got, e3) = get_via(p, &big, want, 15, false).await;
         let ok = e3.is_empty() && got >= want;
@@ -747,7 +749,12 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
         if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
         if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
         r["sites"] = sites; r["site_ms"] = site_ms;
-        out.push(r);
+        Some(r)
+    };
+    let mut pending = vs.into_iter();
+    while let Some(first) = pending.next() {
+        let (a,b,c) = tokio::join!(measure(Some(first)), measure(pending.next()), measure(pending.next()));
+        out.extend([a,b,c].into_iter().flatten());
     }
     for result in &mut out { result["site_job"] = json!(job); }
     let _ = child.kill();
