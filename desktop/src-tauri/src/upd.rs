@@ -2,7 +2,6 @@
 //! - Одна загрузка за раз: повторный запрос (кнопка, перезагрузка страницы, автопроверка) не начинает новую, а показывает
 //!   прогресс текущей. 26.09 у владельца шли три загрузки сразу, полоса прыгала 52% -> 3% -> 52%, сеть легла.
 //! - Напрямую с нашего сервера; медленно (< 500 КБ/с) или обрыв - через туннель (вход проверки ядра). VPN при загрузке не трогаем.
-//! - 40% канала - только когда кроме нас идёт заметный трафик; в простое - полная скорость; медленно напрямую - туннель.
 //! - Докачка при обрыве (Range), до 30 попыток.
 //! - Подпись проверяем так же, как плагин обновлений (minisign, ключ из tauri.conf.json), и только потом ставим.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,14 +45,11 @@ pub(crate) fn phys_rx(nets: &mut sysinfo::Networks) -> u64 {
 }
 
 /// Скачать файл обновления. `progress(pct)` - 0..100.
-/// 26.09 ночь (владелец): полная скорость, пока человек сетью не пользуется; 40% канала - только когда кроме нас идёт заметный
-/// трафик (> 50 КБ/с по физическим интерфейсам). Напрямую медленнее ~500 КБ/с (замер за первые 6 с) или обрыв - сразу через
-/// туннель (если VPN включён), с докачкой с того же места. Цель - ~100 МБ за 1-2 минуты.
+/// При медленной загрузке пробуем доступный туннель с докачкой.
 pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(u64)) -> Result<Vec<u8>, String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut total: Option<u64> = None;
     let mut via_tunnel = false;
-    let mut cap: f64 = 0.0;                  // байт/с без ограничения (лучшее измеренное)
     let mut last_err = String::new();
     let mut nets = sysinfo::Networks::new_with_refreshed_list();
     // 30.09 (владелец: Mac «Обновить» - 0%, «ещё раз» - снова 0%): 30 с без единого байта - ошибка, а не 30 попыток по 30 с молча;
@@ -114,19 +110,12 @@ pub async fn fetch(url: &str, tunnel_ok: bool, mut progress: impl FnMut(u64)) ->
                         let all = phys_rx(&mut nets) as f64;
                         let ours = win_ours as f64;
                         let other = ((all - ours) / wdt).max(0.0);
-                        if !busy { cap = cap.max(ours / wdt); }
                         busy = other > 50_000.0;
                         win_t = Instant::now(); win_ours = 0;
                     }
                     if !via_tunnel && tunnel_ok && el >= 6.0 && got / el < 500_000.0 && !busy {
                         slow = true;              // напрямую медленно - пробуем туннель
                         break;
-                    }
-                    if busy && cap > 0.0 {
-                        let rate = (cap * 0.4).max(64.0 * 1024.0);
-                        let need = win_ours as f64 / rate;
-                        let wel = win_t.elapsed().as_secs_f64();
-                        if need > wel { sleep_ms(((need - wel) * 1000.0) as u64).await; }
                     }
                 }
                 Ok(None) => {
