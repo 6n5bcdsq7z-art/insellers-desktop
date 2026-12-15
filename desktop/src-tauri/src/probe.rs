@@ -529,12 +529,28 @@ async fn site_checks(port: u16, socks: bool, enabled: bool) -> (Value, Value) {
         let start = Instant::now();
         (check(port, socks, url).await, start.elapsed().as_millis().max(1) as u64)
     }
-    let (tg, wa, yt) = tokio::join!(
-        timed(port, socks, "https://telegram.org/"),
-        timed(port, socks, "https://www.whatsapp.com/"),
-        timed(port, socks, "https://www.youtube.com/")
-    );
-    (json!({"tg":tg.0,"wa":wa.0,"yt":yt.0}), json!({"tg":tg.1,"wa":wa.1,"yt":yt.1}))
+    let targets = [
+        ("tg", "https://telegram.org/"),
+        ("yt", "https://www.youtube.com/"),
+        ("wa", "https://www.whatsapp.com/"),
+        ("ig", "https://www.instagram.com/"),
+        ("gpt", "https://chatgpt.com/"),
+        ("dc", "https://discord.com/"),
+        ("fb", "https://www.facebook.com/"),
+        ("x", "https://x.com/"),
+        ("tt", "https://www.tiktok.com/"),
+        ("nf", "https://www.netflix.com/"),
+    ];
+    let mut checks = json!({});
+    let mut times = json!({});
+    for pair in targets.chunks_exact(2) {
+        let (a,b) = tokio::join!(timed(port, socks, pair[0].1), timed(port, socks, pair[1].1));
+        for ((key,_), (ok,ms)) in pair.iter().copied().zip([a,b]) {
+            checks[key] = json!(ok);
+            times[key] = json!(ms);
+        }
+    }
+    (checks, times)
 }
 
 async fn get_via(port: u16, url: &str, max: usize, secs: u64, socks: bool) -> (u64, usize, String) {
@@ -730,7 +746,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
     let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
     let mut out = Vec::new();
-    // Bound simultaneous routes, including the three HTTPS requests per route.
+    // Bound simultaneous routes, including two simultaneous HTTPS requests per route.
     let measure = |v: Option<Value>| async {
         let v = v?;
         let id = v["id"].as_str().unwrap_or("").to_string();
