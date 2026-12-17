@@ -135,7 +135,9 @@ jobs:
           mkdir -p src-tauri/binaries && cd src-tauri/binaries
           base=https://github.com/XTLS/Xray-core/releases/download/v26.3.27   # 27.09: закреплено (было latest) - Go 1.27 (26.9.x) даёт #6797
           if [ "$RUNNER_OS" = "Windows" ]; then
-            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o x.zip $base/Xray-windows-64.zip && unzip -o -q x.zip xray.exe && mv xray.exe xray-x86_64-pc-windows-msvc.exe
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o x.zip "$base/Xray-windows-64.zip"
+            python -c "from zipfile import ZipFile; from pathlib import Path; z=ZipFile('x.zip'); payload=z.read('xray.exe'); assert payload.startswith(b'MZ'), 'Invalid Xray executable'; Path('xray-x86_64-pc-windows-msvc.exe').write_bytes(payload)"
+            test -s xray-x86_64-pc-windows-msvc.exe
           elif [ "$RUNNER_OS" = "Linux" ]; then
             curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o x.zip $base/Xray-linux-64.zip && unzip -o -q x.zip xray && mv xray xray-x86_64-unknown-linux-gnu && chmod +x xray-*
           else
