@@ -23,6 +23,10 @@ pub fn routed_tunnel(table: &str) -> Option<String> {
     for line in table.lines() {
         let columns: Vec<_> = line.split_whitespace().collect();
         let Some(destination) = columns.first() else { continue };
+        // macOS keeps scoped routes on idle utun interfaces. They cannot
+        // take over unbound traffic. Ignore down, reject and blackhole routes.
+        let Some(flags) = columns.get(2) else { continue };
+        if !flags.contains('U') || flags.contains(['I','R','B']) { continue; }
         let Some(interface) = columns.iter().find(|v| v.starts_with("utun")
             && v[4..].chars().all(|c| c.is_ascii_digit()) && v.len() > 4) else { continue };
         if matches!(*destination, "default" | "0.0.0.0/0") { return Some(interface.to_string()); }
@@ -50,6 +54,10 @@ mod tests {
         assert!(!foreign_proxy(true, "127.0.0.1", 38809, 38809, 38808));
         assert!(!foreign_proxy(true, "localhost", 38808, 38809, 38808));
         assert!(!foreign_proxy(false, "proxy.example", 443, 38809, 38808));
+    }
+    #[test] fn ignore_scoped_or_down_mac_routes() {
+        assert_eq!(routed_tunnel("default link#12 UGScIg utun4\ndefault link#13 GSc utun5"), None);
+        assert_eq!(routed_tunnel("default link#12 UGScg utun4"), Some("utun4".into()));
     }
     #[test] fn tun_default_is_a_conflict_without_network_extension() {
         assert_eq!(routed_tunnel("default 10.0.0.1 UGSc utun4"), Some("utun4".into()));

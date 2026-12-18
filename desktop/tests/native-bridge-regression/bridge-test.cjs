@@ -1,11 +1,11 @@
 'use strict';
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const source=fs.readFileSync(process.argv[2],'utf8');
-function setup(origin,child=false){const intervals=[],location={origin,host:new URL(origin).host,href:origin+'/app'};
+function setup(origin,child=false){const timers=[],intervals=[],location={origin,host:new URL(origin).host,href:origin+'/app'};
  const document={visibilityState:'visible',readyState:'complete',title:'',body:{innerText:''},getElementById:()=>({}),addEventListener:()=>{}};
- const ctx={window:{},location,document,URL,navigator:{userActivation:{isActive:true}},sessionStorage:{getItem:()=>null,setItem:()=>{},removeItem:()=>{}},performance:{getEntriesByType:()=>[]},setTimeout:()=>{},setInterval:f=>intervals.push(f),Date,JSON,encodeURIComponent,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}}};
+ const ctx={window:{},location,document,URL,navigator:{userActivation:{isActive:true}},sessionStorage:{getItem:()=>null,setItem:()=>{},removeItem:()=>{}},performance:{getEntriesByType:()=>[]},setTimeout:(f,ms)=>{if(ms===85)timers.push(f)},setInterval:f=>intervals.push(f),Date,JSON,encodeURIComponent,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}}};
  ctx.window.self=ctx.window;ctx.window.top=child?{}:ctx.window;
- ctx.window.dispatchEvent=()=>{};ctx.window.addEventListener=()=>{};ctx.window.open=()=>{};vm.createContext(ctx);vm.runInContext(source,ctx);return{ctx,location,intervals};}
+ ctx.window.dispatchEvent=()=>{};ctx.window.addEventListener=()=>{};ctx.window.open=()=>{};vm.createContext(ctx);vm.runInContext(source,ctx);return{ctx,location,intervals,drain:()=>{while(timers.length)timers.shift()()}};}
 let n=0;
 for(const origin of ['https://ads.example','http://vpn.insellers.su','https://vpn.insellers.su:444']){const s=setup(origin);assert.strictEqual(s.ctx.window.InsellersNative,undefined);assert.equal(s.intervals.length,0);n++;}
 for(const origin of ['https://vpn.insellers.su','https://ads.example']){const s=setup(origin,true);assert.strictEqual(s.ctx.window.InsellersNative,undefined);assert.equal(s.intervals.length,0);n++;}
@@ -14,8 +14,8 @@ assert(bridge);assert.equal(bridge.getToken(),'fixture.token.value');n++;
 assert.equal(typeof bridge.getDiag,'function','Desktop must expose actual path_now to the shared protocol confirmation');n++;
 const cases=[['disconnect','vpn_disconnect',[]],['connect','vpn_connect',[]],['login','login',[]],['setToken','set_token',['fixture.token.value']],['checkUpdate','check_update',[]],['setPref','set_pref',['reconnect',true]],['setTheme','set_theme',['light']],['setLang','set_lang',['en']],['probe','probe',[]],['probeFunnel','probe_funnel',[]],['probeVariants','probe_variants',[]],['probeVariantsBackground','probe_variants_background',[]]];
 let nonce=null;
-for(const [method,cmd,args]of cases){bridge[method](...args);const u=new URL(s.location.href,'https://vpn.insellers.su');assert.equal(u.pathname,'/__native/'+cmd);assert(/^[0-9a-f]{64}$/.test(u.searchParams.get('n')));if(nonce===null)nonce=u.searchParams.get('n');assert.equal(u.searchParams.get('n'),nonce);assert.doesNotThrow(()=>JSON.parse(u.searchParams.get('a')));n++;}
-s.intervals[0]();assert.equal(new URL(s.location.href,'https://vpn.insellers.su').pathname,'/__native/page_alive');assert.equal(new URL(s.location.href,'https://vpn.insellers.su').searchParams.get('n'),nonce);n++;
+for(const [method,cmd,args]of cases){bridge[method](...args);s.drain();const u=new URL(s.location.href,'https://vpn.insellers.su');assert.equal(u.pathname,'/__native/'+cmd);assert(/^[0-9a-f]{64}$/.test(u.searchParams.get('n')));if(nonce===null)nonce=u.searchParams.get('n');assert.equal(u.searchParams.get('n'),nonce);assert.doesNotThrow(()=>JSON.parse(u.searchParams.get('a')));n++;}
+s.intervals[0]();s.drain();assert.equal(new URL(s.location.href,'https://vpn.insellers.su').pathname,'/__native/page_alive');assert.equal(new URL(s.location.href,'https://vpn.insellers.su').searchParams.get('n'),nonce);n++;
 const states=JSON.parse(fs.readFileSync(process.argv[2]+'.status.json','utf8'));
 const expected=['','','naive','','tuic','','tuic\";window.pwned=1;//'];
 assert.equal(states.length,expected.length);

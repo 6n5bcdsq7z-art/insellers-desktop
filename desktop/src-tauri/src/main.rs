@@ -523,9 +523,23 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
   window.__INS_GUEST_UNTIL = {guest};
   // Канал страница → приложение: переход на /__native/<команда>. Приложение перехватывает его
   // в on_navigation и отменяет — страница остаётся на месте. Не зависит от IPC Tauri для удалённых сайтов.
+  // WebKit can coalesce same-turn location assignments. Send one command
+  // per navigation turn, preserving the nonce and the order of user actions.
+  var commands = [], sending = false;
+  function flushCommand() {{
+    if (!commands.length) {{ sending = false; return; }}
+    sending = true;
+    try {{ location.href = commands.shift(); }} catch (e) {{}}
+    setTimeout(flushCommand, 85);
+  }}
   var inv = function (cmd, args) {{
-    try {{ location.href = "/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})); }} catch (e) {{}}
+    commands.push("/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})));
+    if (!sending) flushCommand();
   }};
+  var samples = [];
+  window.addEventListener("ins:device-samples", function (event) {{
+    if (Array.isArray(event.detail)) samples = samples.concat(event.detail).slice(-40);
+  }});
   // Only a trusted Connect/protocol click authorizes replacing another VPN.
   // Automatic web retries use the same bridge but must not take over the network.
   var manualConnectUntil = 0;
@@ -571,7 +585,8 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     probe: function () {{ inv("probe"); }},
     // 01.10: «Не работает?» - воронка мимо туннеля, ответ событием window "ins:funnel"
     probeFunnel: function () {{ inv("probe_funnel"); }},
-    probeVariants: function () {{ inv("probe_variants"); }},
+    getProbeResults: function () {{ return JSON.stringify(samples); }},
+    probeVariants: function () {{ samples = []; inv("probe_variants"); }},
     probeVariantsBackground: function () {{ inv("probe_variants_background"); }}
   }};
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).

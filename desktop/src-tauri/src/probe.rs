@@ -668,7 +668,7 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
     }
     let lat = urls["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
     let big = urls["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
-    let want = 65536usize;
+    let want = if big.ends_with("/32k") { 32768usize } else { 65536usize };
     let (sites, site_ms) = site_checks(port, true, urls["check_sites"].as_bool().unwrap_or(false)).await;
     let (hs, _, e1) = get_via(port, &lat, 1024, 10, true).await;
     if !e1.is_empty() {
@@ -694,6 +694,25 @@ async fn engine_one(app: &tauri::AppHandle, id: &str, kind: &str, port: u16, pat
 }
 
 
+// Never expose endpoint names, credentials or raw errors to the webview.
+fn publish_samples(app: &tauri::AppHandle, rows: &[Value]) {
+    use tauri::Manager;
+    let clean: Vec<Value> = rows.iter().filter_map(|row| {
+        let (_, variant) = row["id"].as_str()?.split_once('|')?;
+        let kind = variant.split('|').next()?;
+        let key = match kind {
+            "amneziawg"|"naive"|"tuic"|"mieru"|"anytls"|"trusttunnel" => kind.to_owned(),
+            _ => format!("cfg:AUTO|{}", variant.replace("|frag", "|tlsfrag")),
+        };
+        Some(json!({"key":key,"at":crate::now_ms(),"complete":true,"ok":row["ok"],
+            "rtt_ms":row["rtt_ms"].as_u64().or_else(||row["hs_ms"].as_u64()),
+            "bytes":row["bytes"],"want_bytes":row["want_bytes"],"sites":row["sites"]}))
+    }).collect();
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:device-samples',{{detail:{}}}))",Value::Array(clean)));
+    }
+}
+
 pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
@@ -709,14 +728,16 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     // 29.09 (владелец: замеров с устройств 0 за 7 суток) - каждая причина пропуска и итог отправки - в журнал
     let skip = |why: &str| crate::remote_log("probe.variants", json!({"ok": false, "stage": "skip", "why": why}));
     if token.is_empty() { skip("no_token"); return Err("no_token"); }
-    if low_power() || battery_low() { skip("power"); return Err("power"); }
+    if !manual && (low_power() || battery_low()) { skip("power"); return Err("power"); }
     if !manual && user_busy().await { skip("user_busy"); return Err("user_busy"); }
     let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
     let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
     let base = sub.split('?').next().unwrap_or("").to_string();
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
-    let mut plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1")).send().await {
+    let mode = if manual { "&manual=1&fast=1" } else { "" };
+    let mut plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1{mode}"))
+        .header("X-Hwid", format!("ins-{}", crate::install_id())).send().await {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
         _ => { skip("no_plan"); return Err("no_plan"); }
     };
@@ -735,7 +756,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     if !plan["urls"].is_object() { plan["urls"] = json!({}); }
     plan["urls"]["site_job"] = json!(job);
     plan["urls"]["check_sites"] = json!(manual || job > 0);
-    if manual || job > 0 { plan["urls"]["big"] = json!("https://vpn.insellers.su/probe/128k"); }
+    if manual || job > 0 { plan["urls"]["big"] = json!("https://vpn.insellers.su/probe/32k"); }
     let ps = path.to_string_lossy().to_string();
     let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
         Ok(x) => x,
@@ -767,15 +788,25 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
         r["sites"] = sites; r["site_ms"] = site_ms;
         Some(r)
     };
-    let mut pending = vs.into_iter();
-    while let Some(first) = pending.next() {
-        let (a,b,c) = tokio::join!(measure(Some(first)), measure(pending.next()), measure(pending.next()));
-        out.extend([a,b,c].into_iter().flatten());
+    // Poll up to 20 local proxy lanes together without detached tasks.
+    let mut lanes: Vec<_> = vs.into_iter().take(20).map(|v| Box::pin(measure(Some(v)))).collect();
+    while !lanes.is_empty() {
+        let (index, row) = std::future::poll_fn(|cx| {
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(row) = std::future::Future::poll(lane.as_mut(), cx) {
+                    return std::task::Poll::Ready((i, row));
+                }
+            }
+            std::task::Poll::Pending
+        }).await;
+        drop(lanes.swap_remove(index));
+        if let Some(row) = row { out.push(row); }
     }
     for result in &mut out { result["site_job"] = json!(job); }
     let _ = child.kill();
     drop(rx);
     let _ = std::fs::remove_file(&path);
+    if manual { publish_samples(app, &out); }
     let n = out.len();
     let passed = out.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
     let body = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
@@ -791,6 +822,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
         let mut eout = engines_round(app, dir, &engs, &plan["urls"]).await;
         for result in &mut eout { result["site_job"] = json!(job); }
         if !eout.is_empty() {
+            if manual { publish_samples(app, &eout); }
             let n_e = eout.len();
             let passed_e = eout.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
             let ebody = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
