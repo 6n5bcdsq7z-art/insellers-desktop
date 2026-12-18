@@ -128,6 +128,7 @@ jobs:
           node -e "const f='src-tauri/tauri.conf.json';const j=require('./'+f);j.version=process.env.VER;require('fs').writeFileSync(f,JSON.stringify(j,null,2))"
           sed -i.bak "s/^version = \"1.0.0\"/version = \"$VER\"/" src-tauri/Cargo.toml && rm -f src-tauri/Cargo.toml.bak
       - run: npm install
+      - run: node tests/brand.cjs
       - run: npx tauri icon src-tauri/app-icon.png
       - name: Ядро Xray (sidecar)
         run: |
