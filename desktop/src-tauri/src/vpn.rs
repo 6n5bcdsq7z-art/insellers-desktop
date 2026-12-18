@@ -563,12 +563,6 @@ fn add_probe_rule(cfg: &mut Value) {
     if !cfg["routing"].is_object() { cfg["routing"] = json!({}); }
     cfg["api"] = json!({"tag": "api", "services": ["RoutingService"]});   // этап 7: xray api bo
     // 27.09 (п.5): счётчики по выходам для быстрого сторожа заморозки (только 127.0.0.1)
-    cfg["stats"] = json!({});
-    if !cfg["policy"].is_object() { cfg["policy"] = json!({}); }
-    if !cfg["policy"]["system"].is_object() { cfg["policy"]["system"] = json!({}); }
-    cfg["policy"]["system"]["statsOutboundUplink"] = json!(true);
-    cfg["policy"]["system"]["statsOutboundDownlink"] = json!(true);
-    cfg["metrics"] = json!({"tag": "metrics", "listen": format!("127.0.0.1:{METRICS_PORT}")});
     let old = cfg["routing"]["rules"].as_array().cloned().unwrap_or_default();
     let mut rules = vec![json!({"type": "field", "inboundTag": ["api-in"], "outboundTag": "api"}), rule];
     rules.extend(old);
@@ -664,14 +658,25 @@ async fn freeze_watch(app: AppHandle, dir: PathBuf, gen: u32, choice: String) {
     let mut hist: std::collections::VecDeque<(u64, u64)> = std::collections::VecDeque::new();
     let mut stall_since = 0u64;
     let mut last_switch = 0u64;
-    crate::tokio_sleep(10).await;
+    let mut traffic = crate::session_traffic::Session::default();
+    let session = UP_AT.load(std::sync::atomic::Ordering::SeqCst);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1000))).await.ok();
+        tick.tick().await;
         if cur_gen(&app) != gen || !wanted(&app) { break; }
         let v: Value = match client.get(&url).send().await {
             Ok(r) => r.json().await.unwrap_or(Value::Null),
             Err(_) => { prev = None; hist.clear(); continue; }        // ядро перезапускается / без metrics (старый конфиг)
         };
+        if cur_gen(&app) != gen || !wanted(&app) { break; }
+        if let Some((rx, tx)) = traffic.read(&v, &cur_path()) {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.eval(&format!("window.__INS_TRAFFIC={{at:Date.now(),data:[{session},{rx},{tx}]}}"));
+            }
+        }
+        // Keep the existing freeze detector's startup grace period.
+        if crate::now_ms().saturating_sub(session) < 10_000 { continue; }
         let (mut up, mut down) = (0u64, 0u64);
         if let Some(o) = v.pointer("/stats/outbound").and_then(|x| x.as_object()) {
             for (tag, c) in o {
@@ -921,6 +926,7 @@ async fn xray_candidates(app: &AppHandle, client: &reqwest::Client, url: &str, o
         refresh_physical_binding(&mut cfg, physical_interface.as_deref());
         if prepared { cfg["inbounds"] = local_inbounds(); }   // config.last.json прежних версий - без входа проверки
         add_probe_rule(&mut cfg);
+        crate::session_traffic::enable(&mut cfg, METRICS_PORT);
         out.push((tag, cfg));
     }
     if out.is_empty() { return Err("Сервер ещё не отдаёт конфигурацию для приложения".into()); }
@@ -1140,6 +1146,8 @@ fn launch_router(app: &AppHandle, dir: &PathBuf) -> Result<(), String> {
 }
 
 fn launch_router_value(app: &AppHandle, dir: &PathBuf, config: &Value) -> Result<(), String> {
+    let mut config = config.clone();
+    crate::session_traffic::enable(&mut config, METRICS_PORT);
     let p = dir.join("router.json");
     if !crate::private_file::write_private(&p, &config.to_string()) { return Err("Не удалось сохранить маршруты".into()); }
     let (mut rx, child) = app.shell().sidecar("xray").map_err(|e| e.to_string())?

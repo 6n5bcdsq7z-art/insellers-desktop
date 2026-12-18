@@ -10,6 +10,7 @@ mod connection_guard;
 mod vpn_handover;
 mod connection_journal;
 mod traffic_probe;
+mod session_traffic;
 mod check;
 mod probe;
 mod tun;
@@ -536,6 +537,9 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     commands.push("/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})));
     if (!sending) flushCommand();
   }};
+  window.addEventListener("ins:vpn", function (event) {{
+    if (event.detail.state !== "connected") window.__INS_TRAFFIC = null;
+  }});
   var samples = [], probeStage = "";
   window.addEventListener("ins:probe-stage", function (event) {{ probeStage = event.detail; }});
   window.addEventListener("ins:protocol-probe", function (event) {{
@@ -563,6 +567,10 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     getConnectedAt: function () {{ return window.__INS_CONN_AT || 0; }},
     getHwid: function () {{ return {hw}; }},
     getModel: function () {{ return {model}; }},
+    getTunnelSessionTraffic: function () {{
+      var t = window.__INS_TRAFFIC;
+      return window.__INS_VPN === "connected" && t && Date.now() - t.at < 6500 ? JSON.stringify(t.data) : "";
+    }},
     getSessionBytes: function () {{ return window.__INS_BYTES || 0; }},
     supportsAutoOpen: function () {{ return true; }},
     getPref: function (k) {{ return !!(window.__INS_PREFS || {{}})[k]; }},

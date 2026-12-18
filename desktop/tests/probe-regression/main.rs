@@ -1,3 +1,4 @@
+#[path="../../src-tauri/src/session_traffic.rs"] mod session_traffic;
 #[path = "../../src-tauri/src/private_file.rs"]
 mod private_file;
 #[path = "../../src-tauri/src/traffic_probe.rs"]
@@ -21,6 +22,18 @@ async fn sequence(responses:Vec<(u16,usize)>)->u16 {
 }
 #[tokio::main]
 async fn main(){
+ let mut cfg = json!({});
+ session_traffic::enable(&mut cfg,38814);
+ assert_eq!(cfg["metrics"]["listen"],"127.0.0.1:38814");
+ for tag in ["proxy","srv:test","awg","hy2@fixture"] {
+    let mut counter = session_traffic::Session::default();
+    let snapshot = |n| json!({"stats":{"outbound":{(tag):{"downlink":n,"uplink":2*n},"direct":{"downlink":n,"uplink":n}}}});
+    assert_eq!(counter.read(&snapshot(7),tag), Some((0,0)));
+    assert_eq!(counter.read(&snapshot(17),tag), Some((10,20)));
+    assert_eq!(counter.read(&json!({}),tag), None);
+    assert_eq!(counter.read(&snapshot(2),tag), Some((12,24)));
+ }
+ println!("PASS session traffic directions, direct exclusion and reset");
  assert!(allowed_site(&reqwest::Url::parse("https://www.instagram.com/accounts/login/").unwrap(),"instagram.com"));
  for url in ["https://fakeinstagram.com/","http://instagram.com/","https://instagram.com.fake.org/"] {
     assert!(!allowed_site(&reqwest::Url::parse(url).unwrap(),"instagram.com"));
