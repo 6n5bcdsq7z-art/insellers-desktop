@@ -20,10 +20,11 @@ mod vpn_handover {
 mod tauri {pub mod async_runtime{pub async fn spawn_blocking<F:FnOnce()->R,R>(f:F)->Result<R,()>{Ok(f())}}}
 fn stop(_: &AppHandle){EVENTS.lock().unwrap().push("stop_ours");}
 fn stop_transport(app: &AppHandle){GENERATION.fetch_add(1,Ordering::SeqCst);stop(app);}
-fn cur_gen(_: &AppHandle)->usize{GENERATION.load(Ordering::SeqCst)}
+fn wanted(_: &AppHandle)->bool{true}
+fn cur_gen(_: &AppHandle)->u32{GENERATION.load(Ordering::SeqCst) as u32}
 fn notify(_: &AppHandle,_: &str,_: &str){}
 async fn tokio_sleep(_:u64){}
-async fn start_once(_:AppHandle, handover:Option<vpn_handover::Stopped>)->Result<(),String>{
+async fn start_once(_:AppHandle, handover:Option<vpn_handover::Stopped>,_:u32)->Result<(),String>{
  let mode=MODE.load(Ordering::SeqCst);
  if mode==3{return Err("BOOTSTRAP:fixture".into());}
  GENERATION.fetch_add(1,Ordering::SeqCst); // production start_once performs own cleanup

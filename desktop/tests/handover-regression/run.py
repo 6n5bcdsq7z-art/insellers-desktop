@@ -7,9 +7,9 @@ with tempfile.TemporaryDirectory(prefix='vpn-handover-regression-') as td:
  out=Path(td)
  subprocess.run([a.rustc,'--edition=2021','--test',str(root/'src-tauri/src/vpn_handover.rs'),'-o',str(out/'module')],check=True)
  subprocess.run([str(out/'module')],check=True)
- if sys.platform!='darwin':sys.exit(0)
+
  s=source.read_text();start=s.index('async fn start_with_handover(');end=s.index('\nasync fn start_once(',start)
- actual=s[start:end]
+ actual=s[start:end].replace('#[cfg(target_os = "macos")]', '')
  fixture=Path(__file__).with_name('wrapper.rs').read_text().replace('// ACTUAL_WRAPPER',actual)
  (out/'test.rs').write_text(fixture)
  subprocess.run([a.rustc,'--edition=2021','--test','-Awarnings',str(out/'test.rs'),'-o',str(out/'wrapper')],check=True)

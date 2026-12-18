@@ -13,15 +13,15 @@ use tauri_plugin_shell::ShellExt;
 fn external_connection() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("/usr/sbin/scutil").args(["--nc", "list"])
-            .output().ok().filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let Ok(output) = crate::vpn_handover::command_output("/usr/sbin/scutil", &["--nc", "list"], 3) else {
+            return vec!["VPN с неизвестным состоянием".to_owned()];
+        };
         let connections = crate::connection_guard::connected_network_extensions(&output);
         if !connections.is_empty() { return connections; }
         if !crate::tun::active() {
-            let routes = std::process::Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"])
-                .output().ok().filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let Ok(routes) = crate::vpn_handover::command_output("/usr/sbin/netstat", &["-rn", "-f", "inet"], 3) else {
+                return vec!["туннель с неизвестным маршрутом".to_owned()];
+            };
             if crate::connection_guard::routed_tunnel(&routes).is_some() {
                 return vec!["другой VPN с системным туннелем".to_owned()];
             }
@@ -60,10 +60,8 @@ fn proxy_left_on() -> bool {
 /// Раньше ставили только на текущую — после смены сети выключение не находило свой прокси и он оставался.
 #[cfg(target_os = "macos")]
 mod mac {
-    use std::process::Command;
     fn ns(args: &[&str]) -> String {
-        Command::new("/usr/sbin/networksetup").args(args).output().ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+        crate::vpn_handover::command_output("/usr/sbin/networksetup", args, 3).unwrap_or_default()
     }
     /// Включённые сетевые службы (выключенные помечены «*»).
     fn services() -> Vec<String> {
@@ -1513,10 +1511,26 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
     // Only an explicit Connect action may stop a known foreign Network Extension.
     let manual_handover = handover.is_some();
+    let mut switched = false;
+    #[cfg(target_os = "macos")]
+    let mut new_interface = None;
+    let mut helper_ready = false;
     let mut conflicts = tauri::async_runtime::spawn_blocking(external_connection).await.unwrap_or_default();
     #[cfg(target_os = "macos")]
     if !conflicts.is_empty() {
         if let Some(stopped) = handover {
+            // Do not tear down the working service for an authorization dialog.
+            if !crate::pref("tun_off") {
+                notify(&app, "connecting", "Проверяем разрешение macOS…");
+                let path = dir.clone();
+                let install = tauri::async_runtime::spawn_blocking(move || crate::tun::install(&path));
+                let installed = tokio::time::timeout(Duration::from_secs(35), install).await;
+                if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
+                if !matches!(installed, Ok(Ok(Ok(())))) {
+                    return Err(bootstrap_error("Проверьте разрешение на установку помощника INSELLERS в macOS. Прежний VPN не отключён.".into()));
+                }
+                helper_ready = true;
+            }
             crate::remote_log("vpn.handover_begin", json!({}));
             notify(&app, "connecting", "Переключаем VPN…");
             let check_app = app.clone();
@@ -1525,7 +1539,18 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                     || cur_gen(&check_app) != my_gen)).await
                 .map_err(|_| "Не удалось переключить VPN".to_string())??;
             crate::remote_log("vpn.handover_stopped", json!({}));
-            conflicts = tauri::async_runtime::spawn_blocking(external_connection).await.unwrap_or_default();
+            switched = true;
+            notify(&app, "connecting", "Ждём восстановления сети…");
+            let check = app.clone();
+            let interface = tauri::async_runtime::spawn_blocking(move || {
+                crate::vpn_handover::settled_route(|| {
+                    let route = crate::vpn_handover::command_output("/sbin/route", &["-n","get","default"], 1).ok()?;
+                    physical_interface(&route, "")
+                }, || cur_gen(&check) != my_gen, || std::thread::sleep(Duration::from_millis(200)))
+            }).await.map_err(|_| "Не удалось проверить маршрут macOS".to_owned())??;
+            new_interface = Some(interface);
+            conflicts = tauri::async_runtime::spawn_blocking(external_connection).await
+                .map_err(|_| "Не удалось проверить другое подключение".to_owned())?;
         }
     }
     if !conflicts.is_empty() {
@@ -1598,7 +1623,11 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let path = dir.join("config.json");
         let total = cands.len();
         let mut ok_cfg: Option<Vec<u8>> = None;
-        for (i, (tag, cfg)) in cands.into_iter().enumerate() {
+        let paths_started = std::time::Instant::now();
+        for (i, (tag, mut cfg)) in cands.into_iter().enumerate() {
+            if switched && paths_started.elapsed() >= Duration::from_secs(12) { break; }
+            #[cfg(target_os = "macos")]
+            if switched { refresh_physical_binding(&mut cfg, new_interface.as_deref()); }
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             if i > 0 { notify(&app, "connecting", &format!("Путь не отвечает - пробуем другой ({}/{})…", i + 1, total)); }
             let bytes = serde_json::to_vec(&cfg).unwrap();
@@ -1607,7 +1636,8 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             let desc = path_desc(&cfg);
             tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(700))).await.ok();
-            let (ok, transferred, ms, why) = probe_real_t("32k", 9).await;
+            let budget = if switched { 12u64.saturating_sub(paths_started.elapsed().as_secs()).clamp(1, 7) } else { 9 };
+            let (ok, transferred, ms, why) = probe_real_t("32k", budget).await;
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             if ok {
                 crate::remote_log("vpn.path_ok", json!({"path": tag, "desc": desc, "try": i + 1,
@@ -1644,7 +1674,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let dns = if is_awg || naive_profile.as_ref().map(crate::naive::requires_tcp_dns).unwrap_or(false) { "tcp" } else { "udp" };
         let d2 = dir.clone();
         let r = tauri::async_runtime::spawn_blocking(move || {
-            crate::tun::install(&d2)?;
+            if !helper_ready { crate::tun::install(&d2)?; }
             crate::tun::up(SOCKS_PORT, &bypass, dns)
         }).await.unwrap_or_else(|e| Err(e.to_string()));
         if cur_gen(&app) != my_gen { crate::tun::down(); kill_child(&app); return Err("CANCELLED".into()); }
@@ -1658,12 +1688,14 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                 let mut probe_bytes = 0;
                 let mut probe_ms = 0;
                 notify(&app, "connecting", "Проверяем доступ к сайтам…");
-                for i in 0..3u64 {
-                    tauri::async_runtime::spawn_blocking(move || std::thread::sleep(Duration::from_millis(1000 + 1500 * i))).await.ok();
+                let attempts = if switched { 2 } else { 3 };
+                for i in 0..attempts {
+                    let delay = if switched { 350 + 650 * i } else { 1000 + 1500 * i };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     // stop() already removed this TUN/core when it changed the
                     // generation. StartGuard prevents a new startup until return.
                     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
-                    let result = crate::traffic_probe::check_routed(32_768, Duration::from_secs(8)).await;
+                    let result = crate::traffic_probe::check_routed(32_768, Duration::from_secs(if switched { 5 } else { 8 })).await;
                     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
                     (ok, probe_bytes, probe_ms, why) = result;
                     if ok { break; }

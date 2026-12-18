@@ -60,14 +60,53 @@ pub fn restore(system: &mut impl System, stopped: &[Service]) -> Result<(), Stri
     }
     Err("Прежний VPN не подтвердил подключение. Включите его вручную".into())
 }
+// A disconnected Network Extension can still own the default route.
+// Require two consecutive observations of the same physical interface.
+pub fn settled_route(mut sample: impl FnMut() -> Option<String>, cancelled: impl Fn() -> bool,
+                     mut pause: impl FnMut()) -> Result<String, String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut previous = None;
+    for _ in 0..25 {
+        if cancelled() { return Err("CANCELLED".into()); }
+        if std::time::Instant::now() >= until { break; }
+        let current = sample();
+        if let Some(name) = current.as_ref() {
+            if current == previous { return Ok(name.clone()); }
+        }
+        previous = current;
+        pause();
+    }
+    Err("После отключения другого VPN macOS не восстановила сетевой маршрут".into())
+}
+
+#[cfg(test)]
+#[test]
+fn route_handover() {
+    let mut samples = [None, Some("en1".into()), None, Some("en0".into()), Some("en0".into())].into_iter();
+    assert_eq!(settled_route(|| samples.next().unwrap(), || false, || {}), Ok("en0".into()));
+    assert!(settled_route(|| None, || false, || {}).is_err());
+    assert_eq!(settled_route(|| panic!(), || true, || {}), Err("CANCELLED".into()));
+}
+
 #[cfg(target_os="macos")]
 pub struct Mac;
 #[cfg(target_os="macos")]
 fn scutil(args: &[&str]) -> Result<String,String> {
+    command_output("/usr/sbin/scutil", args, 5)
+}
+
+#[cfg(any(target_os="macos", test))]
+pub fn command_output(program: &str, args: &[&str], seconds: u64) -> Result<String,String> {
+    use std::io::Read;
     use std::{process::{Command,Stdio},time::{Duration,Instant},thread};
-    let mut child=Command::new("/usr/sbin/scutil").args(args).stdout(Stdio::piped()).stderr(Stdio::null())
+    let mut child=Command::new(program).args(args).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().map_err(|_| "Не удалось обратиться к VPN macOS".to_string())?;
-    let until=Instant::now()+Duration::from_secs(5);
+    let mut pipe = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let until=Instant::now()+Duration::from_secs(seconds);
     loop {
         match child.try_wait() {
             Ok(Some(_))=>break,
@@ -75,9 +114,10 @@ fn scutil(args: &[&str]) -> Result<String,String> {
             _=>{let _=child.kill();let _=child.wait();return Err("macOS не ответила на запрос переключения VPN".into());}
         }
     }
-    let out=child.wait_with_output().map_err(|_| "Не удалось получить состояние VPN macOS".to_string())?;
-    if !out.status.success() { return Err("macOS не разрешила переключить другое VPN-подключение".into()); }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let out=child.wait().map_err(|_| "Не удалось получить состояние VPN macOS".to_string())?;
+    if !out.success() { return Err("macOS не разрешила переключить другое VPN-подключение".into()); }
+    let bytes = reader.join().ok().and_then(Result::ok).ok_or("Не удалось прочитать состояние сети")?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 #[cfg(target_os="macos")]
 impl System for Mac {
@@ -121,4 +161,12 @@ mod tests {
  #[test]fn stuck_disconnect_is_failure(){let mut f=Fake{active:vec![service()],stuck:true,..Fake::default()};assert!(disconnect(&mut f,&saved(),||false).is_err());}
  #[test]fn restore_does_not_replace_new_user_connection(){let mut f=Fake{active:vec![Service{id:"another".into(),name:"another".into()}],..Fake::default()};assert!(restore(&mut f,&[service()]).is_err());assert!(f.start.is_empty());}
  #[test]fn cannot_stop_unidentified_tun(){let mut f=Fake::default();assert!(disconnect(&mut f,&saved(),||false).is_err());assert!(f.stop.is_empty());}
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn drains_large_output_and_bounds_stalled_command() {
+    let output = command_output("/usr/bin/head", &["-c","262144","/dev/zero"], 2).unwrap();
+    assert_eq!(output.len(), 262144);
+    assert!(command_output("/bin/sleep", &["5"], 1).is_err());
 }
