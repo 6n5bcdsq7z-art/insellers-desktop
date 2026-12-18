@@ -517,17 +517,49 @@ pub fn variants_due(dir: &std::path::Path) -> bool {
 
 async fn site_checks(port: u16, socks: bool, enabled: bool) -> (Value, Value) {
     if !enabled { return (Value::Null, Value::Null); }
-    async fn check(port: u16, socks: bool, url: &str) -> bool {
+    async fn check(port: u16, socks: bool, url: &str) -> Option<bool> {
         let scheme = if socks { "socks5h" } else { "http" };
-        let Ok(proxy) = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")) else { return false };
-        let Ok(client) = reqwest::Client::builder().proxy(proxy)
-            .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build() else { return false };
-        let Ok(mut response) = client.get(url).send().await else { return false };
-        response.status().is_success() && matches!(response.chunk().await, Ok(Some(b)) if !b.is_empty())
+        let proxy = reqwest::Proxy::all(format!("{scheme}://127.0.0.1:{port}")).ok()?;
+        let initial = reqwest::Url::parse(url).ok()?;
+        let domain = initial.host_str()?.trim_start_matches("www.").to_owned();
+        let client = reqwest::Client::builder().proxy(proxy)
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15")
+            .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().ok()?;
+        let mut next = initial;
+        for _ in 0..4 {
+            let mut response = match client.get(next.clone()).header("Accept-Encoding", "identity").send().await {
+                Ok(r) => r,
+                Err(e) if e.is_timeout() || e.is_connect() => return Some(false),
+                Err(_) => return None,
+            };
+            if response.status().is_redirection() {
+                next = next.join(response.headers().get("location")?.to_str().ok()?).ok()?;
+                if !allowed_site(&next, &domain) { return None; }
+                continue;
+            }
+            if response.status().as_u16() != 200 { return None; }
+            let mut body = Vec::new();
+            while body.len() < 24576 {
+                let Some(chunk) = response.chunk().await.ok()? else { break; };
+                body.extend_from_slice(&chunk[..chunk.len().min(24576-body.len())]);
+                if domain != "instagram.com" && !body.is_empty() { return Some(true); }
+                if instagram_page(&body) { return Some(true); }
+            }
+            return None;
+        }
+        None
     }
-    async fn timed(port: u16, socks: bool, url: &str) -> (bool, u64) {
+    async fn timed(port: u16, socks: bool, url: &str) -> (Option<bool>, u64) {
         let start = Instant::now();
-        (check(port, socks, url).await, start.elapsed().as_millis().max(1) as u64)
+        let attempt = |u| async move {
+            tokio::time::timeout(Duration::from_secs(6), check(port, socks, u)).await.unwrap_or(Some(false))
+        };
+        let mut result = attempt(url).await;
+        if url == "https://www.instagram.com/" && result != Some(true) {
+            let second = attempt("https://www.instagram.com/accounts/login/").await;
+            result = combine_instagram(result, second);
+        }
+        (result, start.elapsed().as_millis().max(1) as u64)
     }
     let targets = [
         ("tg", "https://telegram.org/"),
@@ -553,10 +585,30 @@ async fn site_checks(port: u16, socks: bool, enabled: bool) -> (Value, Value) {
     let (c,d) = tokio::join!(pair_check(4), pair_check(6));
     let e = pair_check(8).await;
     for ((key,_), (ok,ms)) in targets.into_iter().zip([a,b,c,d,e].into_iter().flatten()) {
-            checks[key] = json!(ok);
+            if let Some(ok) = ok { checks[key] = json!(ok); }
             times[key] = json!(ms);
     }
     (checks, times)
+}
+
+fn allowed_site(url: &reqwest::Url, domain: &str) -> bool {
+    url.scheme() == "https" && url.port_or_known_default() == Some(443)
+        && url.username().is_empty() && url.password().is_none()
+        && url.host_str().is_some_and(|h| h == domain || h.ends_with(&format!(".{domain}")))
+}
+
+fn instagram_page(body: &[u8]) -> bool {
+    let html = String::from_utf8_lossy(body).to_ascii_lowercase();
+    html.contains("<html") && ["cdninstagram.com", "static.cdninstagram.com", "instagram.com/", "<title>instagram", "instagram •"]
+        .iter().any(|marker| html.contains(marker))
+}
+
+fn combine_instagram(first: Option<bool>, second: Option<bool>) -> Option<bool> {
+    match (first, second) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
 }
 
 async fn get_via(port: u16, url: &str, max: usize, secs: u64, socks: bool) -> (u64, usize, String) {
@@ -725,7 +777,17 @@ fn publish_samples(app: &tauri::AppHandle, rows: &[Value]) {
             "amneziawg"|"naive"|"tuic"|"mieru"|"anytls"|"trusttunnel" => kind.to_owned(),
             _ => format!("cfg:AUTO|{}", variant.replace("|frag", "|tlsfrag")),
         };
-        Some(json!({"key":key,"at":crate::now_ms(),"complete":true,"ok":row["ok"],
+        let reason = match row["failure_class"].as_str().unwrap_or("") {
+            "engine_missing" => "engine_missing",
+            "engine_exit" | "socks_timeout" => "engine_error",
+            "config" => "config",
+            "SHORT_READ" => "payload_cutoff",
+            _ if row["ok"] == true => "",
+            _ if row["bytes"].as_u64().unwrap_or(0) > 0 => "payload_cutoff",
+            _ if row["hs_ms"].as_u64().unwrap_or(0) >= 9900 => "timeout",
+            _ => "tcp_failed",
+        };
+        Some(json!({"key":key,"failure_class":reason,"at":crate::now_ms(),"complete":true,"ok":row["ok"],
             "rtt_ms":row["rtt_ms"].as_u64().or_else(||row["hs_ms"].as_u64()),
             "bytes":row["bytes"],"want_bytes":row["want_bytes"],"sites":row["sites"]}))
     }).collect();
@@ -788,7 +850,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     plan["urls"]["check_sites"] = json!(manual || job > 0);
     if manual || job > 0 { plan["urls"]["big"] = json!("https://vpn.insellers.su/probe/32k"); }
     let ps = path.to_string_lossy().to_string();
-    let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.args(["run", "-c", ps.as_str()]).spawn()) {
+    let (rx, child) = match app.shell().sidecar("xray").and_then(|c| c.env("XRAY_LOCATION_ASSET", dir).args(["run", "-c", ps.as_str()]).spawn()) {
         Ok(x) => x,
         Err(e) => { let _ = std::fs::remove_file(&path); skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return Err("spawn"); }
     };
@@ -797,7 +859,15 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
         let mut rx = rx;
         while rx.recv().await.is_some() {}
     });
-    crate::tokio_sleep(2).await;
+    let first_port = vs[0]["port"].as_u64().unwrap_or(0) as u16;
+    let ready = tauri::async_runtime::spawn_blocking(move || {
+        let addr = std::net::SocketAddr::from(([127,0,0,1], first_port));
+        for _ in 0..80 {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() { return true; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }).await.unwrap_or(false);
     if manual { probe_stage(app, "sites"); }
     let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
     let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
@@ -813,6 +883,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
             let v = v?;
             let id = v["id"].as_str().unwrap_or("").to_string();
             let p = v["port"].as_u64().unwrap_or(0) as u16;
+            if !ready { return Some(engine_fail(&id, "local proxy unavailable", "engine_exit")); }
             let ((sites, site_ms), (hs, _, e1)) = tokio::join!(
                 site_checks(p, false, manual || job > 0), get_via(p, &lat, 1024, 10, false));
             if !e1.is_empty() { return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs})); }

@@ -21,6 +21,16 @@ async fn sequence(responses:Vec<(u16,usize)>)->u16 {
 }
 #[tokio::main]
 async fn main(){
+ assert!(allowed_site(&reqwest::Url::parse("https://www.instagram.com/accounts/login/").unwrap(),"instagram.com"));
+ for url in ["https://fakeinstagram.com/","http://instagram.com/","https://instagram.com.fake.org/"] {
+    assert!(!allowed_site(&reqwest::Url::parse(url).unwrap(),"instagram.com"));
+ }
+ assert!(instagram_page(b"<html><title>Instagram</title>"));
+ assert!(!instagram_page(b"<html><title>Access denied</title>"));
+ assert_eq!(combine_instagram(Some(false),Some(true)),Some(true));
+ assert_eq!(combine_instagram(None,Some(false)),None);
+ assert_eq!(combine_instagram(Some(false),Some(false)),Some(false));
+ println!("PASS Instagram fallback and redirect boundaries");
  manual_selection::run();
  cancellation::run();
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -6,7 +6,7 @@ fn main() {
  let a=s.find("async fn site_checks(").unwrap();let b=a+s[a..].find("\nfn engine_fail(").unwrap();
  fs::write(out.join("helper.rs"),format!("use std::time::{{Instant,Duration}};\n{}",&s[a..b])).unwrap();
  let a=s.find("pub async fn run_variants").unwrap();let a=a+s[a..].find("    let measure = |v: Option<Value>|").unwrap();let b=a+s[a..].find("    let _ = child.kill();").unwrap();
- fs::write(out.join("variants.rs"),format!("use serde_json::{{Value,json}};\nasync fn test_variants(vs:Vec<Value>,lat:&str,big:&str,want:usize)->Vec<Value>{{let job=0u64;let manual=false;let on_row=|_: &Value| ();let mut out=Vec::new();\n{}\nout}}",&s[a..b])).unwrap();
+ fs::write(out.join("variants.rs"),format!("use serde_json::{{Value,json}};\nfn engine_fail(_: &str,_:&str,_:&str)->Value{{panic!()}}\nasync fn test_variants(vs:Vec<Value>,lat:&str,big:&str,want:usize)->Vec<Value>{{let job=0u64;let ready=true;let manual=false;let on_row=|_: &Value| ();let mut out=Vec::new();\n{}\nout}}",&s[a..b])).unwrap();
  let vpn=PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../src-tauri/src/vpn.rs");
  println!("cargo:rerun-if-changed={}",vpn.display());
  let v=fs::read_to_string(vpn).unwrap();
