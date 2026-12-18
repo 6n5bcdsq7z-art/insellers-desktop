@@ -46,7 +46,7 @@ body.off .bar::after{animation-duration:2.6s;opacity:.5}
 #mac-install{position:fixed;top:24px;color:#edc87e;background:#201b13;border:1px solid #795e33;padding:10px 18px;border-radius:12px;cursor:pointer}
 /* 02.10 00:16 (владелец): кнопка отчёта - через 3 секунды, в начале может быть просто плохой интернет */
 @keyframes repin{to{opacity:1;visibility:visible}}
-.rep{opacity:0;visibility:hidden;animation:repin .6s ease-out 3s forwards;position:fixed;left:50%;bottom:86px;transform:translateX(-50%);padding:10px 18px;border-radius:12px;border:1px solid rgba(227,189,98,.55);
+.rep{opacity:1;visibility:visible;position:fixed;left:50%;bottom:86px;transform:translateX(-50%);padding:10px 18px;border-radius:12px;border:1px solid rgba(227,189,98,.55);
   background:rgba(20,15,6,.85);color:#f3d58a;font:600 13px system-ui,-apple-system,sans-serif;cursor:pointer;white-space:nowrap}
 .rep.ok{border-color:#3fbf6a;color:#7ee29a;cursor:default}
 .rep-note{position:fixed;left:24px;right:24px;bottom:128px;margin:0;text-align:center;color:rgba(243,213,138,.7);font:12px system-ui,-apple-system,sans-serif}
@@ -94,7 +94,7 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   <p class="sub" id="sub"></p>
   <div class="bar"></div>
   <!-- 30.09 (владелец): как на Android - кнопка отчёта сразу, через 8 с - пояснение; после отправки - зелёная «Отчёт отправлен ✓» -->
-  <button type="button" class="rep" id="rep">Отправить отчёт об ошибке</button>
+  <button type="button" class="rep" id="rep" hidden>Провести диагностику</button>
   <button type="button" id="mac-install" hidden>Скачать обновление для Mac</button>
   <p class="rep-note" id="repn"></p>
 <script>
@@ -135,19 +135,20 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
 
   function say(a, b) { if (st.textContent !== a) st.textContent = a; if (sub.textContent !== b) sub.textContent = b; }
 
+  var diagnosing = false, retryNavigation;
   function go() {
     if (done) return; done = true;
     say('Загружаем', '');
     var wait = Math.max(0, 700 - (Date.now() - t0));        // заставка не мелькает на быстром интернете
     // The local document stays visible until WebKit commits the next page.
     setTimeout(function () {
-      setTimeout(function () {
+      retryNavigation = setTimeout(function () {
         done = false;
         fails++;
         status();
         probe();
       }, 20000);
-      location.replace(APP);
+      location.replace(APP + (diagnosing ? '#startup-diagnostics' : ''));
     }, wait);
   }
 
@@ -155,10 +156,16 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
     if (done || busy) return; busy = true;
     var deadline;
     Promise.race([Promise.resolve().then(check), new Promise(function (_, reject) {
-      deadline = setTimeout(function () { reject(new Error('timeout')); }, 10000);
+      deadline = setTimeout(function () { reject(new Error('timeout')); }, 23000);
     })]).finally(function () { clearTimeout(deadline); })
-      .then(function () { busy = false; go(); })
-      .catch(function () { busy = false; fails++; status(); setTimeout(probe, RECON ? 5000 : (fails < 5 ? 1500 : 3000)); });
+      .then(function () { busy = false;
+        if (diagnosing) repn.textContent = en ? 'Server responded. Opening diagnostics…' : 'Сервер ответил. Открываем диагностику…';
+        go(); })
+      .catch(function () { busy = false; fails++; status();
+        if (diagnosing) repn.textContent = navigator.onLine === false ?
+          (en ? 'Check your connection' : 'Проверьте подключение к сети') :
+          (en ? 'Server unavailable. Retrying…' : 'Сервер не отвечает. Повторяем проверку…');
+        setTimeout(probe, RECON ? 5000 : (fails < 5 ? 1500 : 3000)); });
   }
 
   function status() {
@@ -170,17 +177,20 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
     else say('Идёт подключение', '');
   }
 
-  // 30.09: отчёт об ошибке с экрана загрузки - запросом приложения (страница сюда не дошла)
-  var rep = document.getElementById('rep'), repn = document.getElementById('repn'), sent = false;
-  setTimeout(function () { if (!done && !sent) repn.textContent = 'Долго грузится? Отправьте отчёт об ошибке - мы оперативно исправим проблему'; }, 8000);
+  var rep = document.getElementById('rep'), repn = document.getElementById('repn');
+  var en = !!window.__INS_LANG_EN || document.documentElement.lang === 'en';
+  setTimeout(function () { rep.hidden = false; }, 2500);
+  if (en) rep.textContent = 'Run diagnostics';
   rep.addEventListener('click', function () {
-    if (sent || !TI || !TI.invoke) return;
-    rep.disabled = true; rep.textContent = 'Отправляем…';
-    TI.invoke('splash_report', { why: st.textContent + (sub.textContent ? ' - ' + sub.textContent : ''), secs: Math.round((Date.now() - t0) / 1000) })
-      .then(function (ok) {
-        if (ok) { sent = true; rep.classList.add('ok'); rep.textContent = 'Отчёт отправлен ✓'; repn.textContent = ''; }
-        else { rep.disabled = false; rep.textContent = 'Не отправилось - ещё раз'; }
-      }, function () { rep.disabled = false; rep.textContent = 'Не отправилось - ещё раз'; });
+    diagnosing = true;
+    rep.disabled = true;
+    rep.textContent = en ? 'Running diagnostics…' : 'Идёт диагностика…';
+    repn.textContent = en ? 'Checking network and server…' : 'Проверяем сеть и сервер…';
+    if (done) {
+      clearTimeout(retryNavigation);
+      done = false;
+    }
+    probe();
   });
 
   window.addEventListener('online', function () { fails = 0; status(); probe(); });
