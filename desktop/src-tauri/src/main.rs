@@ -891,7 +891,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_tray_icon_event(|tray, e| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show_main(tray.app_handle()); }
         });
-    if let Some(icon) = app.default_window_icon() { tb = tb.icon(icon.clone()); }
+    // Independent transparent notification artwork, shared with Android.
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../tray.png"))?;
+    tb = tb.icon(icon).icon_as_template(cfg!(target_os = "macos"));
     let tray = tb.build(app)?;
     app.manage(TrayItems { status: status.clone(), toggle: toggle.clone(), open: open.clone(), quit: quit.clone() });
 

@@ -15,3 +15,5 @@ if (fs.existsSync(source)) {
   const artwork = Buffer.from(logo.match(/data:image\/webp;base64,([^"]+)/)[1], 'base64');
   assert(artwork.equals(fs.readFileSync('../miniapp/static/img/shield.webp')));
 }
+assert.equal(hash(fs.readFileSync('src-tauri/tray.png')), 'c4225495bced6c3afa410ec6a507c1ded87e4e1cac71ef0b12dc5f52fd0365c1');
+assert(read('src-tauri/src/main.rs').includes('include_bytes!("../tray.png")'));
