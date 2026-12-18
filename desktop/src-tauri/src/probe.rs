@@ -622,7 +622,6 @@ async fn engines_round(app: &tauri::AppHandle, dir: &std::path::Path, engines: &
         }
         let row = engine_one(app, &id, kind, port, &path, urls).await;
         let _ = std::fs::remove_file(&path);
-    }
         Some(row)
     })).collect();
     while !pending.is_empty() {
