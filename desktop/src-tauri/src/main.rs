@@ -536,9 +536,13 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     commands.push("/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})));
     if (!sending) flushCommand();
   }};
-  var samples = [];
+  var samples = [], probeStage = "";
+  window.addEventListener("ins:probe-stage", function (event) {{ probeStage = event.detail; }});
+  window.addEventListener("ins:protocol-probe", function (event) {{
+    if (event.detail.reason !== "busy" && event.detail.reason !== "cached") probeStage = "";
+  }});
   window.addEventListener("ins:device-samples", function (event) {{
-    if (Array.isArray(event.detail)) samples = samples.concat(event.detail).slice(-40);
+    if (Array.isArray(event.detail)) samples = samples.concat(event.detail).slice(-80);
   }});
   // Only a trusted Connect/protocol click authorizes replacing another VPN.
   // Automatic web retries use the same bridge but must not take over the network.
@@ -586,7 +590,8 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     // 01.10: «Не работает?» - воронка мимо туннеля, ответ событием window "ins:funnel"
     probeFunnel: function () {{ inv("probe_funnel"); }},
     getProbeResults: function () {{ return JSON.stringify(samples); }},
-    probeVariants: function () {{ samples = []; inv("probe_variants"); }},
+    getProbeStage: function () {{ return probeStage; }},
+    probeVariants: function () {{ probeStage = "subscription"; inv("probe_variants"); }},
     probeVariantsBackground: function () {{ inv("probe_variants_background"); }}
   }};
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).

@@ -5,7 +5,9 @@ function setup(origin,child=false){const timers=[],intervals=[],location={origin
  const document={visibilityState:'visible',readyState:'complete',title:'',body:{innerText:''},getElementById:()=>({}),addEventListener:()=>{}};
  const ctx={window:{},location,document,URL,navigator:{userActivation:{isActive:true}},sessionStorage:{getItem:()=>null,setItem:()=>{},removeItem:()=>{}},performance:{getEntriesByType:()=>[]},setTimeout:(f,ms)=>{if(ms===85)timers.push(f)},setInterval:f=>intervals.push(f),Date,JSON,encodeURIComponent,CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}}};
  ctx.window.self=ctx.window;ctx.window.top=child?{}:ctx.window;
- ctx.window.dispatchEvent=()=>{};ctx.window.addEventListener=()=>{};ctx.window.open=()=>{};vm.createContext(ctx);vm.runInContext(source,ctx);return{ctx,location,intervals,drain:()=>{while(timers.length)timers.shift()()}};}
+ const listeners = new Map();
+ ctx.window.addEventListener=(name,fn)=>listeners.set(name,fn);
+ ctx.window.dispatchEvent=event=>listeners.get(event.type)?.(event);ctx.window.open=()=>{};vm.createContext(ctx);vm.runInContext(source,ctx);return{ctx,location,intervals,drain:()=>{while(timers.length)timers.shift()()}};}
 let n=0;
 for(const origin of ['https://ads.example','http://vpn.insellers.su','https://vpn.insellers.su:444']){const s=setup(origin);assert.strictEqual(s.ctx.window.InsellersNative,undefined);assert.equal(s.intervals.length,0);n++;}
 for(const origin of ['https://vpn.insellers.su','https://ads.example']){const s=setup(origin,true);assert.strictEqual(s.ctx.window.InsellersNative,undefined);assert.equal(s.intervals.length,0);n++;}
@@ -21,3 +23,21 @@ const expected=['','','naive','','tuic','','tuic\";window.pwned=1;//'];
 assert.equal(states.length,expected.length);
 for(let i=0;i<states.length;i++){vm.runInContext(states[i],s.ctx);const before=s.location.href;const diag=JSON.parse(bridge.getDiag());assert.deepEqual(Object.keys(diag),['path_now']);assert.equal(diag.path_now,expected[i]);assert.equal(s.location.href,before);assert.equal(s.ctx.window.pwned,undefined);n++;}
 console.log(n+' actual-generated bridge/origin/watchdog checks PASS');
+
+const device = setup('https://vpn.insellers.su').ctx.window;
+const picker = device.InsellersNative;
+const emit = (type,detail) => device.dispatchEvent({type,detail});
+picker.probeVariants();
+assert.equal(picker.getProbeStage(),'subscription');
+emit('ins:probe-stage','sites');
+emit('ins:device-samples',[{key:'tuic',complete:true,ok:true}]);
+assert.equal(JSON.parse(picker.getProbeResults())[0].key,'tuic');
+assert.equal(picker.getProbeStage(),'sites');
+picker.probeVariants();
+emit('ins:protocol-probe',{reason:'busy'});
+assert.equal(JSON.parse(picker.getProbeResults()).length,1);
+emit('ins:device-samples',[{key:'naive',complete:true,ok:false}]);
+emit('ins:protocol-probe',{reason:'upload'});
+assert.equal(picker.getProbeStage(),'');
+assert.equal(JSON.parse(picker.getProbeResults()).length,2);
+console.log('PASS streaming and report failure');

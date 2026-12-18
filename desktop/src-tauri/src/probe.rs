@@ -543,12 +543,18 @@ async fn site_checks(port: u16, socks: bool, enabled: bool) -> (Value, Value) {
     ];
     let mut checks = json!({});
     let mut times = json!({});
-    for pair in targets.chunks_exact(2) {
+    let pair_check = |i: usize| async move {
+        let pair = &targets[i..i+2];
         let (a,b) = tokio::join!(timed(port, socks, pair[0].1), timed(port, socks, pair[1].1));
-        for ((key,_), (ok,ms)) in pair.iter().copied().zip([a,b]) {
+        [a,b]
+    };
+    // Two pairs per wave keep socket pressure bounded on macOS.
+    let (a,b) = tokio::join!(pair_check(0), pair_check(2));
+    let (c,d) = tokio::join!(pair_check(4), pair_check(6));
+    let e = pair_check(8).await;
+    for ((key,_), (ok,ms)) in targets.into_iter().zip([a,b,c,d,e].into_iter().flatten()) {
             checks[key] = json!(ok);
             times[key] = json!(ms);
-        }
     }
     (checks, times)
 }
@@ -589,34 +595,50 @@ fn engine_fail(id: &str, err: &str, cls: &str) -> Value {
     json!({"id": id, "ok": false, "err": err, "want_bytes": 65536, "bytes": 0, "failure_class": cls})
 }
 
-async fn engines_round(app: &tauri::AppHandle, dir: &std::path::Path, engines: &[Value], urls: &Value) -> Vec<Value> {
+async fn engines_round(app: &tauri::AppHandle, dir: &std::path::Path, engines: &[Value], urls: &Value, manual: bool) -> Vec<Value> {
     let mut out = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    for item in engines {
-        if Instant::now() >= deadline { break; }
+    // Each child owns its config and port. Poll all children without detaching them.
+    let mut pending: Vec<_> = engines.iter().take(20).enumerate().map(|(index, item)| Box::pin(async move {
         let id = item["id"].as_str().unwrap_or("").to_string();
-        if id.is_empty() { continue; }
-        let Some(kind) = item["kind"].as_str() else { out.push(engine_fail(&id, "нет kind", "config")); continue; };
+        if id.is_empty() { return None; }
+        let Some(kind) = item["kind"].as_str() else { return Some(engine_fail(&id, "нет kind", "config")); };
         let Some(port) = item["port"].as_u64().filter(|p| (1024..=65000).contains(p)).map(|p| p as u16) else {
-            out.push(engine_fail(&id, "нет порта движка", "config")); continue;
+            return Some(engine_fail(&id, "нет порта движка", "config"));
         };
         let Some(profile) = item.get("profile").filter(|p| p.is_object()) else {
-            out.push(engine_fail(&id, "нет профиля движка", "config")); continue;
+            return Some(engine_fail(&id, "нет профиля движка", "config"));
         };
         if !crate::naive::available_protocol(kind) {
-            out.push(engine_fail(&id, "движок не установлен в этой сборке", "engine_missing")); continue;
+            return Some(engine_fail(&id, "движок не установлен в этой сборке", "engine_missing"));
         }
         let cfg = match crate::naive::engine(profile, port, crate::now_ms()) {
             Ok(c) => c,
-            Err(e) => { out.push(engine_fail(&id, &e, "config")); continue; }
+            Err(e) => { return Some(engine_fail(&id, &e, "config")); }
         };
         let settings = cfg.as_str().map(str::to_owned).unwrap_or_else(|| cfg.to_string());
-        let path = dir.join("probe-engine.json");
+        let path = dir.join(format!("probe-engine-{index}.json"));
         if !crate::private_file::write_private(&path, &settings) {
-            out.push(engine_fail(&id, "не удалось сохранить настройки", "config")); continue;
+            return Some(engine_fail(&id, "не удалось сохранить настройки", "config"));
         }
-        out.push(engine_one(app, &id, kind, port, &path, urls).await);
+        let row = engine_one(app, &id, kind, port, &path, urls).await;
         let _ = std::fs::remove_file(&path);
+    }
+        Some(row)
+    })).collect();
+    while !pending.is_empty() {
+        let (index, row) = std::future::poll_fn(|cx| {
+            for (i, task) in pending.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(row) = std::future::Future::poll(task.as_mut(), cx) {
+                    return std::task::Poll::Ready((i, row));
+                }
+            }
+            std::task::Poll::Pending
+        }).await;
+        drop(pending.swap_remove(index));
+        if let Some(row) = row {
+            if manual { publish_samples(app, std::slice::from_ref(&row)); }
+            out.push(row);
+        }
     }
     out
 }
@@ -713,6 +735,13 @@ fn publish_samples(app: &tauri::AppHandle, rows: &[Value]) {
     }
 }
 
+fn probe_stage(app: &tauri::AppHandle, stage: &str) {
+    use tauri::Manager;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.eval(&format!("window.dispatchEvent(new CustomEvent('ins:probe-stage',{{detail:{}}}))",json!(stage)));
+    }
+}
+
 pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
@@ -736,6 +765,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let base = sub.split('?').next().unwrap_or("").to_string();
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
     let mode = if manual { "&manual=1&fast=1" } else { "" };
+    if manual { probe_stage(app, "plan"); }
     let mut plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1{mode}"))
         .header("X-Hwid", format!("ins-{}", crate::install_id())).send().await {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
@@ -747,6 +777,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     let _ = std::fs::write(dir.join("vprobe_every_h"), plan["every_h"].as_u64().unwrap_or(1).to_string());
     let path = dir.join("probe-variants.json");
     if !crate::private_file::write_private(&path, &plan["config"].to_string()) { skip("write_config"); return Err("write_config"); }
+    if manual { probe_stage(app, "core"); }
     let job = match direct.post(format!("{}/api/app/site-check", crate::BASE))
         .header("X-Hwid", format!("ins-{}", crate::install_id()))
         .header("X-App-Token", &token).timeout(Duration::from_secs(3)).send().await {
@@ -762,51 +793,63 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
         Ok(x) => x,
         Err(e) => { let _ = std::fs::remove_file(&path); skip(&format!("spawn: {}", e.to_string().chars().take(100).collect::<String>())); return Err("spawn"); }
     };
+    // Drain both output streams so a verbose core cannot block on a full pipe.
+    tauri::async_runtime::spawn(async move {
+        let mut rx = rx;
+        while rx.recv().await.is_some() {}
+    });
     crate::tokio_sleep(2).await;
+    if manual { probe_stage(app, "sites"); }
     let lat = plan["urls"]["latency"].as_str().unwrap_or("https://vpn.insellers.su/probe/204").to_string();
     let big = plan["urls"]["big"].as_str().unwrap_or("https://vpn.insellers.su/probe/128k").to_string();
     let want = if big.ends_with("/256k") { 262144 } else if big.ends_with("/32k") { 32768 } else { 131072 };
     let mut out = Vec::new();
-    // Bound simultaneous routes, including two simultaneous HTTPS requests per route.
-    let measure = |v: Option<Value>| async {
-        let v = v?;
-        let id = v["id"].as_str().unwrap_or("").to_string();
-        let p = v["port"].as_u64().unwrap_or(0) as u16;
-        let (sites, site_ms) = site_checks(p, false, manual || job > 0).await;
-        let (hs, _, e1) = get_via(p, &lat, 1024, 10, false).await;
-        if !e1.is_empty() { return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs})); }
-        let (rtt, _, e2) = get_via(p, &lat, 1024, 10, false).await;
-        if !e2.is_empty() {
-            return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
+    let engs = plan["engines"].as_array().cloned().unwrap_or_default();
+    let engines = engines_round(app, dir, &engs, &plan["urls"], manual);
+    let primary = async {
+        let on_row = |row: &Value| {
+            if manual { publish_samples(app, std::slice::from_ref(row)); }
+        };
+        let measure = |v: Option<Value>| async {
+            let v = v?;
+            let id = v["id"].as_str().unwrap_or("").to_string();
+            let p = v["port"].as_u64().unwrap_or(0) as u16;
+            let ((sites, site_ms), (hs, _, e1)) = tokio::join!(
+                site_checks(p, false, manual || job > 0), get_via(p, &lat, 1024, 10, false));
+            if !e1.is_empty() { return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e1, "hs_ms": hs})); }
+            let (rtt, _, e2) = get_via(p, &lat, 1024, 10, false).await;
+            if !e2.is_empty() {
+                return Some(json!({"id": id, "sites": sites, "site_ms": site_ms, "ok": false, "err": e2, "hs_ms": hs, "rtt_ms": rtt}));
 
-        }
-        let (ms, got, e3) = get_via(p, &big, want, 15, false).await;
-        let ok = e3.is_empty() && got >= want;
-        let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "bytes": got, "want_bytes": want, "kb": ((got as f64) / 102.4).round() / 10.0});
-        if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
-        if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
-        r["sites"] = sites; r["site_ms"] = site_ms;
-        Some(r)
-    };
-    // Poll up to 20 local proxy lanes together without detached tasks.
-    let mut lanes: Vec<_> = vs.into_iter().take(20).map(|v| Box::pin(measure(Some(v)))).collect();
-    while !lanes.is_empty() {
-        let (index, row) = std::future::poll_fn(|cx| {
-            for (i, lane) in lanes.iter_mut().enumerate() {
-                if let std::task::Poll::Ready(row) = std::future::Future::poll(lane.as_mut(), cx) {
-                    return std::task::Poll::Ready((i, row));
-                }
             }
-            std::task::Poll::Pending
-        }).await;
-        drop(lanes.swap_remove(index));
-        if let Some(row) = row { out.push(row); }
-    }
-    for result in &mut out { result["site_job"] = json!(job); }
-    let _ = child.kill();
-    drop(rx);
-    let _ = std::fs::remove_file(&path);
-    if manual { publish_samples(app, &out); }
+            let (ms, got, e3) = get_via(p, &big, want, 15, false).await;
+            let ok = e3.is_empty() && got >= want;
+            let mut r = json!({"id": id, "ok": ok, "hs_ms": hs, "rtt_ms": rtt, "ms": ms, "bytes": got, "want_bytes": want, "kb": ((got as f64) / 102.4).round() / 10.0});
+            if ms > 0 { r["kbps"] = json!(got as f64 * 8.0 / ms as f64); }
+            if !ok { r["err"] = json!(if e3.is_empty() { format!("прочитано {} КБ из {}", got / 1024, want / 1024) } else { e3 }); }
+            r["sites"] = sites; r["site_ms"] = site_ms;
+            Some(r)
+        };
+        // Poll up to 20 local proxy lanes together without detached tasks.
+        let mut lanes: Vec<_> = vs.into_iter().take(20).map(|v| Box::pin(measure(Some(v)))).collect();
+        while !lanes.is_empty() {
+            let (index, row) = std::future::poll_fn(|cx| {
+                for (i, lane) in lanes.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(row) = std::future::Future::poll(lane.as_mut(), cx) {
+                        return std::task::Poll::Ready((i, row));
+                    }
+                }
+                std::task::Poll::Pending
+            }).await;
+            drop(lanes.swap_remove(index));
+            if let Some(row) = row { on_row(&row); out.push(row); }
+        }
+        for result in &mut out { result["site_job"] = json!(job); }
+        let _ = child.kill();
+        let _ = std::fs::remove_file(&path);
+    };
+    let (_, mut eout) = tokio::join!(primary, engines);
+    if manual { probe_stage(app, "report"); }
     let n = out.len();
     let passed = out.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
     let body = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
@@ -817,12 +860,10 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     // ---- Stage 6 (05.12): личные движки (naive/tuic/mieru/anytls/trusttunnel) - отдельный раунд после Xray-вариантов.
     // Sidecar-процессы заводятся на своих SOCKS-портах из плана; живое подключение (VpnState.child) не трогаем.
     let mut uploaded = st == "200";
-    let engs = plan["engines"].as_array().cloned().unwrap_or_default();
     if !engs.is_empty() {
-        let mut eout = engines_round(app, dir, &engs, &plan["urls"]).await;
         for result in &mut eout { result["site_job"] = json!(job); }
         if !eout.is_empty() {
-            if manual { publish_samples(app, &eout); }
+
             let n_e = eout.len();
             let passed_e = eout.iter().filter(|r| r["ok"].as_bool().unwrap_or(false)).count();
             let ebody = json!({"net": "", "device": format!("ins-{}", crate::install_id()), "platform": "desktop",
