@@ -901,7 +901,14 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
             Some(r)
         };
         // Poll up to 20 local proxy lanes together without detached tasks.
-        let mut lanes: Vec<_> = vs.into_iter().take(20).map(|v| Box::pin(measure(Some(v)))).collect();
+        let mut keys = std::collections::HashSet::new();
+        let (mut first, rest): (Vec<_>, Vec<_>) = vs.into_iter().partition(|v| {
+            let id = v["id"].as_str().unwrap_or("");
+            keys.insert(id.split_once('|').map_or(id, |(_,variant)| variant).to_owned())
+        });
+        first.extend(rest);
+        let mut queue = first.into_iter().map(|v| Box::pin(measure(Some(v))));
+        let mut lanes: Vec<_> = queue.by_ref().take(20).collect();
         while !lanes.is_empty() {
             let (index, row) = std::future::poll_fn(|cx| {
                 for (i, lane) in lanes.iter_mut().enumerate() {
@@ -912,6 +919,7 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
                 std::task::Poll::Pending
             }).await;
             drop(lanes.swap_remove(index));
+            if let Some(next) = queue.next() { lanes.push(next); }
             if let Some(row) = row { on_row(&row); out.push(row); }
         }
         for result in &mut out { result["site_job"] = json!(job); }

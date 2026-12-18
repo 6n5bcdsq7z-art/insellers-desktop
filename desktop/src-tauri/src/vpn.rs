@@ -482,15 +482,22 @@ fn save_profile(last: &std::path::Path, bytes: &[u8], account: &str, url: &str, 
 
 /// Ссылка на подписку человека по токену входа.
 pub(crate) async fn sub_url(client: &reqwest::Client, token: &str) -> Result<String, String> {
-    // 26.09: сразу после закрытия другого VPN (Happ в режиме TUN) сеть на Маке пару секунд «висит» - один запрос на 20 с
-    // давал «Нет связи с сервером», хотя повтор через 6 с проходил за 2 с. Теперь 3 попытки по 8 с с паузой 2 с.
+    // Two independent origins and a final retry, bounded by one metadata budget.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut resp = None;
     // 29.09 (владелец: на Маке постоянно «по сохранённым настройкам»): вторая попытка - через NL-2 (n2.insellers.su -> тот же
     // бэкенд по WG): если оператор режет адрес NL-1, свежие настройки придут другим путём
     for (i, base) in [crate::BASE, crate::BASE_ALT, crate::BASE].iter().enumerate() {
-        if i > 0 { crate::tokio_sleep(2).await; }
-        match client.get(format!("{}/api/app/sub", base)).header("X-App-Token", token)
-            .timeout(Duration::from_secs(8)).send().await {
+        if i > 0 { tokio::time::sleep(Duration::from_millis(250)).await; }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { break; }
+        let start = std::time::Instant::now();
+        let response = client.get(format!("{}/api/app/sub", base)).header("X-App-Token", token)
+            .timeout(remaining.min(Duration::from_secs(4))).send().await;
+        crate::remote_log("vpn.metadata_request", json!({"try":i+1, "ms":start.elapsed().as_millis() as u64,
+            "status":response.as_ref().ok().map(|r| r.status().as_u16()),
+            "timeout":response.as_ref().err().is_some_and(|e| e.is_timeout())}));
+        match response {
             Ok(r) if r.status().is_server_error() => continue,   // 26.09: 502 на рестарте сервера - повтор, а не «ответил неверно»
             Ok(r) if *base == crate::BASE_ALT && !r.status().is_success() && r.status().as_u16() != 401 => continue,   // запасной ещё не настроен
             Ok(r) => { resp = Some(r); break; }
@@ -541,8 +548,11 @@ fn path_desc(c: &Value) -> String {
     if t == "auto" { return t; }
     let o = match c["outbounds"].as_array().and_then(|a| a.iter().find(|o| o["tag"].as_str() == Some(t.as_str()))) { Some(o) => o, None => return t };
     let kind = if is_hy(o) { "hy2" } else { match o["protocol"].as_str().unwrap_or("") {
-        "trojan" => "trojan", "vmess" => "vmess", "shadowsocks" => "shadowsocks",
-        "vless" => match net_of(o).as_str() { "xhttp" => "xhttp", "grpc" => "grpc", "ws" => "websocket", _ => if o.pointer("/streamSettings/security").and_then(Value::as_str)==Some("reality") { "reality" } else { "vless" } },
+        "trojan" if net_of(o) == "ws" => "trojan-ws",
+        "vmess" if net_of(o) == "ws" => "vmess-ws",
+        "vless" if o.pointer("/streamSettings/security").and_then(Value::as_str) != Some("reality") && o.pointer("/settings/vnext/0/users/0/flow").and_then(Value::as_str).is_some_and(|f| f.contains("vision")) => "vless-vision",
+        "trojan" => "trojan", "vmess" => "vmess", "shadowsocks" => "ss",
+        "vless" => match net_of(o).as_str() { "xhttp" => "xhttp", "grpc" => "vless-grpc", "ws" => "websocket", _ => if o.pointer("/streamSettings/security").and_then(Value::as_str)==Some("reality") { "reality" } else { "vless" } },
         _ => "unknown",
     }};
     let addr = o.pointer("/settings/vnext/0/address").or_else(|| o.pointer("/settings/servers/0/address"))
@@ -1313,7 +1323,12 @@ pub(crate) fn replay_status_script() -> String {
 pub fn notify(app: &AppHandle, state: &str, msg: &str) { notify_code(app, state, msg, ""); }
 
 pub fn notify_code(app: &AppHandle, state: &str, msg: &str, code: &str) {
-    let Some(js) = publish_status(state, msg, code, &cur_path(), wanted(app)) else { return; };
+    let tag = cur_path();
+    let desc = cur_desc();
+    let actual = if tag == "proxy" || tag.starts_with("srv:") {
+        desc.split('@').next().filter(|s| !s.is_empty() && *s != "unknown").unwrap_or(&tag)
+    } else { &tag };
+    let Some(js) = publish_status(state, msg, code, actual, wanted(app)) else { return; };
     // 30.09: сбой подключения - воронка связи мимо туннеля (если сервер её включил этому человеку), не чаще раза в 15 мин
     if state == "error" && code != "guest_expired" {
         if let Ok(d) = data_dir(app) {
@@ -1787,9 +1802,16 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             let conflicts = tauri::async_runtime::spawn_blocking(external_connection).await.unwrap_or_default();
             if cur_gen(&w) != watch_gen || !wanted(&w) { break; }
             if !conflicts.is_empty() {
-                stop(&w);
-                notify(&w, "disconnected", "Обнаружено другое подключение. Оно сохранено, INSELLERS остановлен");
-                break;
+                // A stale route during handover or a failed OS query isn't a takeover.
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                let confirmed = tauri::async_runtime::spawn_blocking(external_connection).await.unwrap_or_default();
+                if cur_gen(&w) != watch_gen || !wanted(&w) { break; }
+                if crate::connection_guard::persistent_conflict(&conflicts, &confirmed) {
+                    crate::remote_log("vpn.conflict_confirmed", json!({"tun": crate::tun::active()}));
+                    stop(&w);
+                    notify(&w, "disconnected", "Обнаружено другое подключение. Оно сохранено, INSELLERS остановлен");
+                    break;
+                }
             }
             if crate::tun::active() {
                 // «пульс» (помощник снимает TUN, если приложение молчит 60 с); TUN пропал (помощник снял) - переподключаемся

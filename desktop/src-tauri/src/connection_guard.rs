@@ -66,3 +66,17 @@ mod tests {
         assert_eq!(routed_tunnel("0/1 link#20 UCS utun3\n128.0/1 link#21 UCS utun4"), None);
     }
 }
+
+pub fn persistent_conflict(first: &[String], second: &[String]) -> bool {
+    second.iter().any(|name| first.contains(name) && !matches!(name.as_str(),
+        "VPN с неизвестным состоянием" | "туннель с неизвестным маршрутом"))
+}
+
+#[test]
+fn distinguishes_transient_routes_and_inconclusive_queries() {
+    let a = vec![String::from("other")];
+    let unknown = vec![String::from("VPN с неизвестным состоянием")];
+    assert!(persistent_conflict(&a, &a));
+    assert!(!persistent_conflict(&a, &[]));
+    assert!(!persistent_conflict(&unknown, &unknown));
+}

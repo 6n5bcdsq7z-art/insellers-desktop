@@ -22,6 +22,12 @@ async fn sequence(responses:Vec<(u16,usize)>)->u16 {
 }
 #[tokio::main]
 async fn main(){
+ let batch = (0..27).map(|i|json!({"id":format!("node{}|kind{}",i/14,i%14),"port":0})).collect();
+ let all = test_variants(batch,"http://probe.invalid/204","http://probe.invalid/32k",32768).await;
+ assert_eq!(all.len(),27);
+ assert!(all.iter().all(|r| r["ok"]==false));
+ println!("PASS 27 variants queued with 20 lanes");
+
  let mut cfg = json!({});
  session_traffic::enable(&mut cfg,38814);
  assert_eq!(cfg["metrics"]["listen"],"127.0.0.1:38814");
