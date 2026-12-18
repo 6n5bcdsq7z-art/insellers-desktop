@@ -64,7 +64,7 @@ mod mac {
         crate::vpn_handover::command_output("/usr/sbin/networksetup", args, 3).unwrap_or_default()
     }
     /// Включённые сетевые службы (выключенные помечены «*»).
-    fn services() -> Vec<String> {
+    pub(super) fn services() -> Vec<String> {
         ns(&["-listallnetworkservices"]).lines().skip(1)
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty() && !l.starts_with('*'))
@@ -777,15 +777,24 @@ fn reconnect_retry(app: &AppHandle, t_ev: u64, reason: &'static str) {
                     crate::remote_log("vpn.wake_ok", json!({"reason": reason, "secs": crate::now_ms().saturating_sub(t_ev) / 1000,
                         "how": "reconnect", "ok": ok, "try": i}));
                     if ok { notify(&b, "connected", "Соединение восстановлено"); return; }
+                    if matches!(reason, "wake" | "net" | "tun_lost") {
+                        notify(&b, "connecting", "Восстанавливаем соединение…");
+                        std::thread::sleep(Duration::from_secs(if i < 3 { 5 } else { 30 }));
+                        continue;
+                    }
                     // The core being alive alone is not a working connection.
                     notify(&b, "error", "Не удалось восстановить связь. Попробуйте другой протокол.");
                     return;
                 }
                 Err(e) if e == "CANCELLED" || e == "BUSY" => return,
+                Err(e) if e.starts_with("OTHER_VPN:") => {
+                    notify(&b, "disconnected", "Активно другое подключение");
+                    return;
+                }
                 Err(e) => {
                     if i == 0 { crate::remote_log("vpn.reconnect_wait", json!({"reason": reason, "err": e.chars().take(120).collect::<String>()})); }
                     notify(&b, "connecting", "Нет сети - ждём и переподключаемся…");
-                    std::thread::sleep(Duration::from_secs(if i < 20 { 30 } else { 120 }));
+                    std::thread::sleep(Duration::from_secs(if i < 3 { 3 << i } else if i < 20 { 30 } else { 120 }));
                 }
             }
         }
@@ -798,11 +807,13 @@ fn wake_recover(app: &AppHandle, gen: u32, reason: &'static str) {
     let w = app.clone();
     let t_ev = crate::now_ms();
     tauri::async_runtime::spawn(async move {
+        if cur_gen(&w) != gen || !wanted(&w) { return; }
         notify(&w, "connecting", "Проверяем связь…");       // 29.09: «Подключено» - только после прошедшей проверки
         tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3))).await.ok();
         for i in 0..2 {
             if cur_gen(&w) != gen || !wanted(&w) { return; }
             let (ok, ms, how) = tunnel_check().await;
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
             if ok {
                 crate::remote_log("vpn.wake_ok", json!({"reason": reason, "secs": crate::now_ms().saturating_sub(t_ev) / 1000, "ms": ms, "how": how, "try": i}));
                 notify(&w, "connected", "");
@@ -812,7 +823,15 @@ fn wake_recover(app: &AppHandle, gen: u32, reason: &'static str) {
         }
         if cur_gen(&w) != gen || !wanted(&w) { return; }
         let now = crate::now_ms();
-        if now.saturating_sub(LAST_FORCED.load(std::sync::atomic::Ordering::SeqCst)) < 60_000 { return; }
+        let age = now.saturating_sub(LAST_FORCED.load(std::sync::atomic::Ordering::SeqCst));
+        if age < 60_000 {
+            tokio::time::sleep(Duration::from_millis(60_000 - age)).await;
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
+            let ok = tunnel_check().await.0;
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
+            if ok { notify(&w, "connected", ""); return; }
+        }
+        let now = crate::now_ms();
         LAST_FORCED.store(now, std::sync::atomic::Ordering::SeqCst);
         crate::remote_log("vpn.wake_reconnect", json!({"reason": reason, "path": cur_path()}));
         notify(&w, "connecting", "Переподключаемся…");
@@ -1817,11 +1836,20 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                 // «пульс» (помощник снимает TUN, если приложение молчит 60 с); TUN пропал (помощник снял) - переподключаемся
                 if !tauri::async_runtime::spawn_blocking(crate::tun::ping).await.unwrap_or(true) && wanted(&w) && cur_gen(&w) == watch_gen {
                     crate::remote_log("vpn.tun_lost", json!({}));
-                    let b = w.clone();
-                    std::thread::spawn(move || { let _ = tauri::async_runtime::block_on(start(b)); });
+                    notify(&w, "connecting", "Восстанавливаем туннель…");
+                    reconnect_retry(&w, crate::now_ms(), "tun_lost");
                     break;
                 }
             } else if !proxy_is_ours() {
+                // Network services can disappear briefly as the OS resumes.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if cur_gen(&w) != watch_gen || !wanted(&w) { break; }
+                if proxy_is_ours() { continue; }
+                #[cfg(target_os = "macos")]
+                if mac::services().is_empty() {
+                    crate::remote_log("vpn.proxy_pending", json!({}));
+                    continue;
+                }
                 if cur_gen(&w) != watch_gen || !wanted(&w) { break; }
                 // Another app or the user changed proxy settings. Do not fight for them.
                 stop(&w);

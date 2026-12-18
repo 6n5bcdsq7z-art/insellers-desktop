@@ -29,7 +29,9 @@ mod retry {
    }
    a.wanted.store(true,Ordering::SeqCst);Ok(())
  }
- async fn tunnel_check()->(bool,u64,String){(*MODE.lock().unwrap()!="probe_failed",1,String::new())}
+ static PROBES: AtomicUsize = AtomicUsize::new(0);
+ async fn tunnel_check()->(bool,u64,String){
+   if *MODE.lock().unwrap()=="wake_delay" {return (PROBES.fetch_add(1,Ordering::SeqCst)>0,1,String::new());}(*MODE.lock().unwrap()!="probe_failed",1,String::new())}
  mod tauri {pub mod async_runtime {pub fn block_on<F:std::future::Future>(f:F)->F::Output{super::super::super::ready(f)}}}
  // ACTUAL_RETRY
  fn fixture(mode:&'static str)->AppHandle{*MODE.lock().unwrap()=mode;AppHandle{wanted:Arc::new(AtomicBool::new(true)),calls:Arc::new(AtomicUsize::new(0)),events:Arc::new(Mutex::new(vec![]))}}
@@ -46,6 +48,11 @@ mod retry {
  }
  #[test] fn no_recovery_when_already_stopped(){let a=fixture("");a.wanted.store(false,Ordering::SeqCst);reconnect_retry(&a,0,"health");assert_eq!(a.calls.load(Ordering::SeqCst),0);}
  #[test] fn busy_or_cancelled_start_not_retried(){for mode in ["busy","cancelled"]{let a=fixture(mode);reconnect_retry(&a,0,"health");assert_eq!(a.calls.load(Ordering::SeqCst),1);assert!(a.events.lock().unwrap().is_empty());}}
+ #[test] fn lost_tun_recovers_after_late_network(){
+   let a=fixture("wake_delay");reconnect_retry(&a,0,"tun_lost");
+   assert_eq!(a.calls.load(Ordering::SeqCst),3);
+   assert_eq!(a.events.lock().unwrap().last().unwrap(),"connected");
+ }
  #[test] fn failed_post_start_probe_never_claims_connected(){let a=fixture("probe_failed");reconnect_retry(&a,0,"health");let e=a.events.lock().unwrap();assert!(!e.iter().any(|x|x=="connected"));assert_eq!(e.last().unwrap(),"error");}
 }
 mod request {

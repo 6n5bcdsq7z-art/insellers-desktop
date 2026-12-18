@@ -1346,7 +1346,14 @@ fn main() {
             // закрытие окна — сворачиваем в трей, VPN продолжает работать; выход — через меню значка
             if let tauri::WindowEvent::CloseRequested { api, .. } = event { let _ = window.hide(); api.prevent_close(); }
             // 30.09: окно снова перед глазами - сторож отсчитывает 15 с заново (таймеры скрытой страницы спят)
-            if let tauri::WindowEvent::Focused(true) = event { SEEN_AT.store(now_ms(), std::sync::atomic::Ordering::Relaxed); }
+            if let tauri::WindowEvent::Focused(true) = event {
+                SEEN_AT.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                if window.label() == "main" {
+                    if let Some(w) = window.app_handle().get_webview_window("main") {
+                        let _ = w.eval(&vpn::replay_status_script());
+                    }
+                }
+            }
             if let tauri::WindowEvent::Focused(false) = event { tauri::async_runtime::spawn(async { flush_logs(true).await; }); }   // 01.10: окно ушло - журнал сразу
         })
         .setup(|app| {
