@@ -13,8 +13,8 @@
 html,body{height:100%;background:#000;overflow:hidden;cursor:default;-webkit-user-select:none;user-select:none}
 body{display:flex;flex-direction:column;align-items:center;justify-content:center;
   background:radial-gradient(70% 45% at 50% 42%,#1a140a 0%,#070604 55%,#000 100%);
-  font-family:'Manrope',-apple-system,'Segoe UI',sans-serif;color:#cfcfcf;text-align:center;opacity:0;animation:in .6s ease-out .05s forwards}
-@keyframes in{to{opacity:1}}
+  font-family:'Manrope',-apple-system,'Segoe UI',sans-serif;color:#cfcfcf;text-align:center;opacity:1;animation:in .6s ease-out}
+@keyframes in{from{opacity:.55}}
 
 /* щит в кольце: кольцо — бегущая золотая дуга */
 .orb{position:relative;width:210px;height:210px;display:grid;place-items:center}
@@ -43,8 +43,7 @@ body{display:flex;flex-direction:column;align-items:center;justify-content:cente
   background:linear-gradient(90deg,transparent,#f3d58a,transparent);animation:run 1.4s ease-in-out infinite}
 @keyframes run{to{left:100%}}
 body.off .bar::after{animation-duration:2.6s;opacity:.5}
-body.leave{animation:out .35s ease-in forwards}
-@keyframes out{to{opacity:0}}
+#mac-install{position:fixed;top:24px;color:#edc87e;background:#201b13;border:1px solid #795e33;padding:10px 18px;border-radius:12px;cursor:pointer}
 /* 02.10 00:16 (владелец): кнопка отчёта - через 3 секунды, в начале может быть просто плохой интернет */
 @keyframes repin{to{opacity:1;visibility:visible}}
 .rep{opacity:0;visibility:hidden;animation:repin .6s ease-out 3s forwards;position:fixed;left:50%;bottom:86px;transform:translateX(-50%);padding:10px 18px;border-radius:12px;border:1px solid rgba(227,189,98,.55);
@@ -96,6 +95,7 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   <div class="bar"></div>
   <!-- 30.09 (владелец): как на Android - кнопка отчёта сразу, через 8 с - пояснение; после отправки - зелёная «Отчёт отправлен ✓» -->
   <button type="button" class="rep" id="rep">Отправить отчёт об ошибке</button>
+  <button type="button" id="mac-install" hidden>Скачать обновление для Mac</button>
   <p class="rep-note" id="repn"></p>
 <script>
 (function () {
@@ -110,6 +110,14 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   // прежняя проверка (запрос без чтения ответа) принимала 502 за «сервер жив».
   var RECON = /[?&]reconnect=/.test(location.search);
   var TI = window.__TAURI_INTERNALS__;
+  var install = document.getElementById('mac-install');
+  if (window.__INS_LANG_EN) install.textContent = 'Download Mac update';
+  if (/Macintosh/.test(navigator.userAgent) && TI && TI.invoke) {
+    setTimeout(function () { install.hidden = false; }, 5000);
+    install.onclick = function () {
+      TI.invoke('open_external', {url:'https://vpn.insellers.su/app/desktop/INSELLERS-VPN.dmg'});
+    };
+  }
   function check() {
     if (TI && TI.invoke) {
       var down = new Error('down');
@@ -131,12 +139,24 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
     if (done) return; done = true;
     say('Загружаем', '');
     var wait = Math.max(0, 700 - (Date.now() - t0));        // заставка не мелькает на быстром интернете
-    setTimeout(function () { document.body.classList.add('leave'); setTimeout(function () { location.replace(APP); }, 300); }, wait);
+    // The local document stays visible until WebKit commits the next page.
+    setTimeout(function () {
+      setTimeout(function () {
+        done = false;
+        fails++;
+        status();
+        probe();
+      }, 20000);
+      location.replace(APP);
+    }, wait);
   }
 
   function probe() {
     if (done || busy) return; busy = true;
-    check()
+    var deadline;
+    Promise.race([Promise.resolve().then(check), new Promise(function (_, reject) {
+      deadline = setTimeout(function () { reject(new Error('timeout')); }, 10000);
+    })]).finally(function () { clearTimeout(deadline); })
       .then(function () { busy = false; go(); })
       .catch(function () { busy = false; fails++; status(); setTimeout(probe, RECON ? 5000 : (fails < 5 ? 1500 : 3000)); });
   }
