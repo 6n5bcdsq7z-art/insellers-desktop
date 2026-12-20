@@ -207,15 +207,6 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   function say(a, b) { if (st.textContent !== a) st.textContent = a; if (sub.textContent !== b) sub.textContent = b; }
 
   var diagnosing = false, retryNavigation;
-  function showBundledHome() {
-    if (done || !TI || !TI.invoke) return;
-    TI.invoke('home_available').then(function(available) {
-      if (!available || done) return;
-      done = true;
-      location.replace('/home.html?app=desktop');
-    }).catch(function(){ /* keep the original retry loop */ });
-  }
-  setTimeout(showBundledHome, 1800);
   function go() {
     if (done) return; done = true;
     say(window.T('Загружаем'), '');
@@ -249,7 +240,6 @@ html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
   }
 
   function status() {
-    if (fails) showBundledHome();
     var off = navigator.onLine === false;
     document.body.classList.toggle('off', off);
     if (off) say(window.T('Ждём интернет'), window.T('Подключите Wi-Fi или раздачу с телефона — приложение откроется само'));

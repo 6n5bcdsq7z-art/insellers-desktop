@@ -198,7 +198,7 @@ fn cur_gen(app: &AppHandle) -> u32 {
     app.try_state::<VpnState>().map(|s| s.guest_gen.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0)
 }
 
-const GUEST_END_MSG: &str = "Бесплатный VPN до входа закончился - войдите через Telegram. Полный интернет: 30 минут за ролик, +3 дня за друга или подписка";
+const GUEST_END_MSG: &str = "Бесплатный VPN до входа закончился - войдите через Telegram. Полный интернет: 30 минут за ролик, +7 дней за друга или подписка";
 
 /// По окончании гостевых минут: есть вход и подписка — переключаемся на неё, иначе отключаемся.
 fn arm_guest_timer(app: &AppHandle, until: u64) {
