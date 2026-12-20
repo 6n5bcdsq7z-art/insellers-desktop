@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"><script src="/js/home-api.js"></script><script>window.__INS_BUNDLED_UI=true;</script>
+  <script>/* 02.10 (владелец): тема и палитра (светлая - 3, тёмная - Классика + 3) - до отрисовки; файл палитры грузим только выбранный */var LIGHTV='5e9288a0';(function(){try{var d=document.documentElement,L=localStorage;try{if(sessionStorage.getItem('ins_fadein')){d.classList.add('lang-in');sessionStorage.removeItem('ins_fadein')}}catch(e){}var p=L.getItem('ins_light_pal'),q=L.getItem('ins_dark_pal');if(['champagne','white','graphite'].indexOf(p)<0)p='champagne';if(['midnight','emerald','bordeaux'].indexOf(q)<0)q='classic';d.setAttribute('data-lpal',p);d.setAttribute('data-dpal',q);if(L.getItem('ins_theme')==='light'){d.setAttribute('data-theme','light');document.write('<link rel="stylesheet" id="light-css" href="/css/light-'+p+'.css?v='+LIGHTV+'">')}else if(q!=='classic'){document.write('<link rel="stylesheet" id="dark-css" href="/css/dark-'+q+'.css?v='+LIGHTV+'">')}}catch(e){}})()</script>
+  <meta charset="utf-8">
+  <meta name="ed3689746e43da418eeedef7a9b00e604a1e5717" content="ed3689746e43da418eeedef7a9b00e604a1e5717" />
+<meta name="kadam-verification" content="kadam98d8b4b80d968c7afbbd867ef3095193" />
+<meta name="adsbitvex-verify" content="gALFdEjw6bz5sNc8yQeZo5AB">
+<meta name="bitmedia-site-verification" content="8190e8cd1ff8cee8c37a679b10dbcc98" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#000000">
+  <title>INSELLERS VPN</title>
+  <link rel="icon" type="image/png" href="/favicon.png?v=pyramid1">
+  <link rel="apple-touch-icon" href="/icon-180.png?v=pyramid1">
+  <!-- Telegram bridge ships with the page: a blocked third-party script must not
+       stop HTML parsing on iPhone. Native clients keep their own bridge. -->
+  <script>
+    (function () {
+      var ours = !!(window.InsellersNative || window.__TAURI_INTERNALS__ || window.__TAURI__);
+      if (!ours) document.write('<script src="/js/vendor/telegram-web-apps-8.0.2.js"><\/script>');
+    })();
+  </script>
+  <!-- Язык загружается до остальных скриптов; поддерживаются все семь языков сайта. -->
+  <script src="/js/nativeshim.js?v=cbdda584"></script>   <!-- 02.10: мост Android - код страницы (должен грузиться первым) -->
+  <script>window.__INS_I18N_V = 11;</script>
+  <script src="/js/i18n.js?v=17a5e9c2"></script>
+  <!-- 02.10 (владелец): плавность везде - цифры перетекают, блоки появляются/исчезают мягко, точечная перерисовка -->
+  <script src="/js/smooth.js?v=30a93bb5"></script>
+  <script>
+    // 02.10 00:39 (владелец): кнопки нижней клавиатуры бота (web_app) не передают initData - бот кладёт в адрес личный ключ
+    // (#ik=..., HMAC сервера, 14 дней). Ключ: берём из адреса, СРАЗУ убираем из адреса (history.replaceState; во фрагменте - на сервер
+    // и в журналы nginx не уходит), держим в sessionStorage и добавляем заголовком X-Web-Key к запросам /api, если нет initData.
+    // Админки по ключу нет (сервер). Ключ устарел/неверный - экран «Откройте бота и нажмите /start».
+    (function () {
+      try {
+        var t = window.Telegram && window.Telegram.WebApp;
+        if (t && t.initData) return;                                   // initData есть - ключ не нужен
+        var h = location.hash || '', m = /(?:^#|&)ik=([A-Za-z0-9_\-.]{20,300})/.exec(h), k = m ? m[1] : '';
+        if (k) {
+          try { sessionStorage.setItem('ins_wk', k); } catch (e) {}
+          var nh = h.replace(/(^#|&)ik=[A-Za-z0-9_\-.]+/, '$1').replace(/^#&/, '#').replace(/&&/, '&');
+          try { history.replaceState(null, '', location.pathname + location.search + (nh === '#' ? '' : nh)); } catch (e) {}
+        } else { try { k = sessionStorage.getItem('ins_wk') || ''; } catch (e) {} }
+        if (!k) return;
+        window.INS_WK = true;
+        var of = window.fetch;
+        window.fetch = function (u, o) {
+          try {
+            var url = typeof u === 'string' ? u : (u && u.url) || '';
+            if (/^\/api\//.test(url) || url.indexOf(location.origin + '/api/') === 0) {
+              o = o || {}; var hd = new Headers(o.headers || {});
+              if (!hd.get('X-Telegram-Init-Data') && !hd.get('X-App-Token')) hd.set('X-Web-Key', k);
+              o.headers = hd;
+            }
+          } catch (e) {}
+          return of.call(this, u, o);
+        };
+        of.call(window, '/api/me', { headers: { 'X-Web-Key': k }, cache: 'no-store' }).then(function (r) {
+          if (r.status !== 401 && r.status !== 403) return;
+          try { sessionStorage.removeItem('ins_wk'); } catch (e) {}
+          var d = document.createElement('div');
+          d.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#0b0d12;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center;font:16px -apple-system,system-ui,sans-serif';
+          d.innerHTML = '<div style="font-size:20px;font-weight:700">Откройте бота и нажмите /start</div><div style="opacity:.7">Кнопки внизу обновятся - и приложение откроется под Вашим аккаунтом.</div>' +
+            '<a href="https://t.me/insellers_vpn_bot?start=menu" style="background:#2f7cf6;color:#fff;border-radius:12px;padding:14px 22px;text-decoration:none;font-weight:600">Открыть бота</a>';
+          var put = function () { document.body.appendChild(d); };
+          if (document.body) put(); else document.addEventListener('DOMContentLoaded', put);
+        }).catch(function () {});
+      } catch (e) {}
+    })();
+  </script>
+  <script>
+    // 02.10 (владелец): страница запуска - из startapp (initDataUnsafe.start_param) или из адреса ?start=… (кнопки нижней клавиатуры
+    // бота - web_app: у них start_param нет). Один помощник для всех экранов: ad / invite / help / buy / connect / home.
+    window.insStart = function () {
+      try {
+        var t = window.Telegram && window.Telegram.WebApp, sp = t && t.initDataUnsafe && t.initDataUnsafe.start_param;
+        if (sp) return String(sp);
+        var m = /[?&]start=([a-z_]{1,20})/.exec(location.search || '');
+        return m ? m[1] : '';
+      } catch (e) { return ''; }
+    };
+  </script>
+  <script>
+    // 29.09 (владелец): vpn.insellers.su в обычном браузере = главная страница скачивания (определяет устройство, /get).
+    // Мини-апп в Telegram и наши приложения НЕ трогаем: уходим на /get, только если это точно не Telegram и не приложение.
+    (function () {
+      try {
+        if (window.InsellersNative || window.__TAURI_INTERNALS__ || window.__TAURI__) return;          // наше приложение
+        var h = (location.hash || '') + (location.search || '');
+        if (/tgWebApp/i.test(h)) return;                                                                 // запуск из Telegram
+        var wa = window.Telegram && window.Telegram.WebApp;
+        if (wa && (wa.initData || (wa.platform && wa.platform !== 'unknown'))) return;                    // мини-апп
+        // скрипт Telegram пишет __telegram__initParams и в обычном браузере ({}), поэтому смотрим именно на данные запуска
+        try { if (/tgWebAppData/.test(sessionStorage.getItem('__telegram__initParams') || '')) return; } catch (e) {}
+        if (/Telegram/i.test(navigator.userAgent || '')) return;                                          // встроенный браузер Telegram
+        if (/[?&](app|admin|stay)=/.test(location.search)) return;                                        // явный вход в мини-апп
+        location.replace('/' + (location.search || ''));
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preload" as="script" href="/js/transport.js?v=495c668dd4df">
+  <link rel="preload" href="/fonts/forum-cyrillic-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/manrope-cyrillic-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/css/style.css?v=4cf1a415dc8d">
+  <link rel="stylesheet" href="/css/time-gift.css?v=d310752db1d4">
+  <link rel="stylesheet" href="/css/light-fix.css?v=05ff69dc1196">
+  <link rel="stylesheet" href="/css/ui-consistency.css?v=f4bda97615cb">
+</head>
+<body data-state="disconnected" data-page="home">
+  <script>
+    // Installed clients can finish navigation even if a critical asset failed.
+    (function () {
+      var shell = new URLSearchParams(location.search).get('app');
+      if (shell !== 'desktop' && !(shell === 'android' && window.InsellersNative)) return;
+      function ready() {
+        var css = document.querySelector('link[href*="/css/style.css"]');
+        try {
+          return !!(css && css.sheet && css.sheet.cssRules.length && document.getElementById('btn-connect') && typeof window.__insAccessEnd === 'function');
+        } catch (e) { return false; }
+      }
+      var box;
+      function recover() {
+        if (ready() || box) return;
+        box = document.createElement('div');
+        box.setAttribute('role','alert');
+        box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#100f0e;color:#f5dc97;display:grid;place-content:center;gap:20px;text-align:center;padding:24px;font:18px sans-serif';
+        box.textContent = 'Не удалось загрузить главный экран';
+        var retry = document.createElement('button');
+        retry.type = 'button';
+        retry.textContent = 'Повторить';
+        retry.style.cssText = 'color:inherit;background:transparent;border:1px solid currentColor;border-radius:16px;padding:14px;font:inherit';
+        retry.onclick = function () { location.reload(); };
+        box.appendChild(retry);
+        if (shell === 'desktop') {
+          var diagnostic = retry.cloneNode(false);
+          diagnostic.textContent = window.T ? window.T('Провести диагностику') : 'Провести диагностику';
+          diagnostic.onclick = function () {
+            history.replaceState(history.state, '', location.pathname + location.search + '#startup-diagnostics');
+            location.reload();
+          };
+          box.appendChild(diagnostic);
+        }
+        if (shell === 'desktop' && /Macintosh/.test(navigator.userAgent)) {
+          var download = document.createElement('a');
+          download.href = 'https://vpn.insellers.su/app/desktop/INSELLERS-VPN.dmg';
+          download.target = '_blank';
+          download.rel = 'noopener';
+          download.style.color = 'inherit';
+          download.textContent = window.T ? window.T('Скачать обновление для Mac') : 'Скачать обновление для Mac';
+          box.appendChild(download);
+        }
+        document.body.appendChild(box);
+      }
+      var timer = setTimeout(recover, 12000);
+      document.addEventListener('DOMContentLoaded', function () {
+        clearTimeout(timer);
+        if (!ready()) recover();
+        else if (box) box.remove();
+      });
+    })();
+  </script>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#fff1b8"/>
+        <stop offset=".28" stop-color="#e9b949"/>
+        <stop offset=".55" stop-color="#9c6a1c"/>
+        <stop offset=".78" stop-color="#f4cf6a"/>
+        <stop offset="1" stop-color="#8a5a14"/>
+      </linearGradient>
+      <linearGradient id="goldS" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#fff4c2"/>
+        <stop offset=".35" stop-color="#f0c55a"/>
+        <stop offset=".6" stop-color="#b07a22"/>
+        <stop offset="1" stop-color="#f7d57a"/>
+      </linearGradient>
+      <linearGradient id="shieldFill" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#1c1c1c"/>
+        <stop offset="1" stop-color="#030303"/>
+      </linearGradient>
+      <symbol id="shield" viewBox="0 0 100 120">
+        <path d="M50 3 L93 17 V57 C93 87 73 105 50 117 C27 105 7 87 7 57 V17 Z" fill="url(#gold)"/>
+        <path d="M50 10 L86 22 V57 C86 82 69 98 50 109 C31 98 14 82 14 57 V22 Z" fill="#0a0a0a"/>
+        <path d="M50 14 L82 25 V57 C82 80 66 94 50 104 C34 94 18 80 18 57 V25 Z" fill="url(#shieldFill)" stroke="url(#gold)" stroke-width="1.6" stroke-opacity=".75"/>
+        <path d="M67 37 H41 L33 45 V51 L41 59 H59 L67 67 V74 L59 82 H33" fill="none" stroke="#5a3a0c" stroke-width="13" stroke-linejoin="bevel" transform="translate(1.2 1.6)"/>
+        <path d="M67 37 H41 L33 45 V51 L41 59 H59 L67 67 V74 L59 82 H33" fill="none" stroke="url(#goldS)" stroke-width="11" stroke-linejoin="bevel"/>
+        <path d="M65 35.5 H41 L34.5 42" fill="none" stroke="#fff6d0" stroke-width="1.2" stroke-opacity=".7"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="app">
+    <header class="top">
+      <button class="icon-btn gift-btn qr-btn" id="gift-btn" type="button" aria-label="Пригласить друзей - QR-код">
+        <!-- 29.09 (владелец): вместо подарка - светящийся QR-код приглашения -->
+        <svg viewBox="0 0 48 48" class="qr-svg">
+          <defs>
+            <linearGradient id="qrG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff0bd"/><stop offset=".45" stop-color="#e3b44e"/><stop offset="1" stop-color="#8a5f18"/></linearGradient>
+            <linearGradient id="qrScan" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3c4" stop-opacity="0"/><stop offset=".5" stop-color="#fff3c4" stop-opacity=".9"/><stop offset="1" stop-color="#fff3c4" stop-opacity="0"/></linearGradient>
+            <clipPath id="qrClip"><rect x="4" y="4" width="40" height="40"/></clipPath>
+          </defs>
+          <g fill="none" stroke="url(#qrG)" stroke-width="1.6">
+            <rect x="4.8" y="4.8" width="11.4" height="11.4" rx="1.4"/><rect x="31.8" y="4.8" width="11.4" height="11.4" rx="1.4"/><rect x="4.8" y="31.8" width="11.4" height="11.4" rx="1.4"/>
+          </g>
+          <g fill="url(#qrG)">
+            <rect x="8.5" y="8.5" width="4" height="4" rx=".6"/><rect x="35.5" y="8.5" width="4" height="4" rx=".6"/><rect x="8.5" y="35.5" width="4" height="4" rx=".6"/>
+            <rect x="20" y="5" width="2.2" height="2.2"/><rect x="24.5" y="8" width="2.2" height="2.2"/><rect x="20.5" y="12" width="2.2" height="2.2"/><rect x="26" y="14" width="2.2" height="2.2"/>
+            <rect x="5" y="20" width="2.2" height="2.2"/><rect x="10" y="22" width="2.2" height="2.2"/><rect x="14.5" y="19.5" width="2.2" height="2.2"/>
+            <rect x="21" y="21" width="3.4" height="3.4" rx=".5"/><rect x="27" y="19.5" width="2.2" height="2.2"/><rect x="33" y="21" width="2.2" height="2.2"/><rect x="39" y="19.5" width="2.2" height="2.2"/>
+            <rect x="19.5" y="27.5" width="2.2" height="2.2"/><rect x="24.5" y="30" width="2.2" height="2.2"/><rect x="21" y="35" width="2.2" height="2.2"/><rect x="20" y="40" width="2.2" height="2.2"/>
+            <rect x="30" y="27" width="2.2" height="2.2"/><rect x="35.5" y="29" width="2.2" height="2.2"/><rect x="40.5" y="27" width="2.2" height="2.2"/>
+            <rect x="31" y="34" width="2.2" height="2.2"/><rect x="37" y="36" width="2.2" height="2.2"/><rect x="33" y="40" width="2.2" height="2.2"/><rect x="40" y="40.5" width="2.2" height="2.2"/>
+          </g>
+          <rect class="qr-scan" x="4" y="2" width="40" height="6" fill="url(#qrScan)" clip-path="url(#qrClip)"/>
+        </svg>
+        <span class="gift-dot"></span>
+      </button>
+      <div class="brand">
+        <div class="wordmark" id="wordmark">
+          <span class="wm-main" data-text="INSELLERS">INSELLERS</span><span class="wm-sep"></span><span class="wm-vpn" data-text="VPN">VPN</span>
+        </div>
+        <div class="wm-tag">PRIVACY<i>•</i>FREEDOM<i>•</i>NO LIMITS</div>
+      </div>
+      <button class="icon-btn eye-btn" id="eye-btn" type="button" aria-label="INSELLERS">
+        <svg viewBox="0 0 48 48" class="eye-svg">
+          <defs>
+            <linearGradient id="eyeGold" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff0bd"/><stop offset=".45" stop-color="#e3b44e"/><stop offset="1" stop-color="#8a5f18"/></linearGradient>
+            <radialGradient id="eyeIris" cx="50%" cy="45%" r="60%"><stop offset="0" stop-color="#fff4cc"/><stop offset=".45" stop-color="#e9bf5c"/><stop offset="1" stop-color="#7a5214"/></radialGradient>
+            <clipPath id="eyeClip"><path d="M11.5 20.5 Q24 11 36.5 20.5 Q24 30 11.5 20.5 Z"/></clipPath>
+          </defs>
+          <g class="eye-rays" stroke="url(#eyeGold)" stroke-width="1" stroke-linecap="round">
+            <path d="M24 2.5v3.5M13 5.5l1.8 2.9M35 5.5l-1.8 2.9M5.5 12.5l3 1.6M42.5 12.5l-3 1.6"/>
+          </g>
+          <path d="M24 7 L44 43 H4 Z" fill="none" stroke="url(#eyeGold)" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M9.6 33 H38.4 M7.3 38 H40.7 M16 33 V38 M24 38 V43 M32 33 V38" fill="none" stroke="url(#eyeGold)" stroke-width=".9" opacity=".75"/>
+          <g class="eye-lid">
+            <path d="M11.5 20.5 Q24 11 36.5 20.5 Q24 30 11.5 20.5 Z" fill="#0b0906" stroke="url(#eyeGold)" stroke-width="1.4"/>
+            <g clip-path="url(#eyeClip)"><g class="eye-pupil" id="eye-pupil">
+              <circle cx="24" cy="20.5" r="5" fill="url(#eyeIris)"/>
+              <circle cx="24" cy="20.5" r="2.2" fill="#0b0906"/>
+              <circle cx="25.3" cy="19.2" r=".9" fill="#fffbe8"/>
+            </g></g>
+          </g>
+        </svg>
+      </button>
+    </header>
+    <div class="top-rule" aria-hidden="true"></div>
+    <div class="notice" id="notice" hidden><span class="notice-ico">!</span><span class="notice-txt" id="notice-txt"></span><button class="notice-x" id="notice-x" type="button" aria-label="Скрыть">×</button></div>
+
+    <main class="page page-home">
+    <section class="stage">
+      <canvas id="map" class="map"></canvas>
+      <div class="orb" id="orb" hidden aria-hidden="true">
+        <div class="orb-glow"></div>
+        <svg class="ring" viewBox="0 0 300 300">
+          <defs>
+            <radialGradient id="disk" cx="50%" cy="50%" r="50%">
+              <stop offset="0" stop-color="#3a2a08"/>
+              <stop offset=".62" stop-color="#1a1204"/>
+              <stop offset=".86" stop-color="#6b4a10"/>
+              <stop offset="1" stop-color="#f8cf62"/>
+            </radialGradient>
+            <linearGradient id="ringGold" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#fff0b0"/>
+              <stop offset=".5" stop-color="#f0bb45"/>
+              <stop offset="1" stop-color="#b8801e"/>
+            </linearGradient>
+            <filter id="blur6" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="6"/></filter>
+            <filter id="blur2" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2"/></filter>
+          </defs>
+          <circle class="disk" cx="150" cy="150" r="118" fill="url(#disk)"/>
+          <circle class="ring-outer" cx="150" cy="150" r="143"/>
+          <g class="seg-rot">
+            <circle class="ring-seg" cx="150" cy="150" r="126"/>
+          </g>
+          <circle class="ring-inner" cx="150" cy="150" r="112"/>
+        </svg>
+        <!-- 30.09 15:35 (владелец: «нагрев»): размытое свечение кольца - отдельным слоем. Пульсирует прозрачность ВСЕГО слоя
+             (видеокарта), размытие рисуется один раз, а не каждый кадр. Порядок слоёв прежний: над дисками, под золотым кольцом -->
+        <svg class="ring ring-glow-l" viewBox="0 0 300 300" aria-hidden="true">
+          <circle class="ring-full-glow" cx="150" cy="150" r="126" filter="url(#blur6)"/>
+        </svg>
+        <svg class="ring" viewBox="0 0 300 300" aria-hidden="true">
+          <circle class="ring-full" cx="150" cy="150" r="126"/>
+          <g class="comet">
+            <circle class="comet-glow" cx="150" cy="150" r="130" filter="url(#blur6)"/>
+            <circle class="comet-arc" cx="150" cy="150" r="130"/>
+            <circle class="comet-arc2" cx="150" cy="150" r="118"/>
+            <circle class="comet-head-glow" cx="280" cy="150" r="9" filter="url(#blur2)"/>
+            <circle class="comet-head" cx="280" cy="150" r="4.5"/>
+          </g>
+        </svg>
+        <canvas id="sparks" class="sparks"></canvas>
+        <div class="shock-wrap" id="shock"></div>
+        <picture class="shield" id="shield"><source srcset="/img/pyramid.svg?v=188" type="image/svg+xml"><img src="/img/pyramid.svg?v=188" alt="" draggable="false"></picture>
+        <span class="shield-shine" aria-hidden="true"></span>
+      </div>
+
+      <section class="connection-card" aria-label="Подключение VPN">
+        <div class="status">
+        <div class="status-line">
+          <span class="status-ico" aria-hidden="true"></span>
+          <span class="status-title" id="status-title" role="status" aria-live="polite">НЕ ПОДКЛЮЧЕНО</span>
+          <span class="status-session-time" id="status-session-time" role="timer" aria-live="off" aria-label="Время подключения" hidden></span>
+          <span id="home-traffic-rate" aria-live="off" title="Входящий и исходящий трафик приложения" hidden></span>
+        </div>
+        <div class="status-sub" id="status-sub">Трафик не защищён</div>
+        <div class="status-list" id="status-list" hidden></div>
+        <button class="sub-line" id="sub-line" type="button" hidden></button>
+        </div>
+        <button class="connection-choice" id="home-protocol" type="button">
+          <span><small>Протокол</small><strong id="home-proto-val">Выберите протокол</strong></span><span aria-hidden="true">›</span>
+        </button>
+
+        <div class="card loc home-access" id="home-access" aria-label="Время доступа">
+          <span class="loc-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9.5 2.5h5M12 2.5V5"/></svg></span>
+          <span class="loc-txt"><small id="loc-label">Доступ</small><b id="conn-time">—</b></span>
+          <button type="button" class="loc-renew" id="loc-renew">Продлить<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+        </div>
+        <button class="cta" id="btn-connect" type="button">
+          <span class="cta-ico"><span class="cta-ring"></span><svg viewBox="0 0 24 24"><path d="M12 3.5v8"/><path d="M6.4 7.2a7.5 7.5 0 1011.2 0"/></svg></span>
+          <span class="cta-txt">ОТКРЫТЬ ПРИЛОЖЕНИЕ</span>
+          <span class="cta-corner c1"></span><span class="cta-corner c2"></span><span class="cta-corner c3"></span><span class="cta-corner c4"></span>
+        </button>
+      </section>
+      <div class="home-ad-slot" id="ad-desktop" aria-label="Реклама"></div>
+        <button class="ad-cta" id="ad-cta" type="button" hidden>
+          <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+          <span>Бесплатный VPN</span><em id="ad-cta-n">1 ролик</em>
+        </button>
+    </section>
+
+    <section class="panel">
+      <!-- disconnected: подключение - тап по щиту -->
+
+      <!-- connecting / disconnecting -->
+      <div class="view view-steps">
+        <ul class="card steps" id="steps"></ul>
+        <button class="gold-btn" id="btn-cancel-connect" type="button" hidden>ОТМЕНИТЬ ПОДКЛЮЧЕНИЕ</button>
+      </div>
+
+      <!-- connected -->
+      <div class="view view-connected">
+        <button class="gold-btn" id="btn-download" type="button"><svg class="btn-run" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="runG" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff6d2" stop-opacity="0"/><stop offset=".5" stop-color="#fff6d2"/><stop offset="1" stop-color="#ffd36b" stop-opacity="0"/></linearGradient></defs><rect x="1" y="1" rx="3" ry="3" pathLength="100"/></svg><span id="dl-text">СКАЧАТЬ ПРИЛОЖЕНИЕ</span></button>
+        <button class="free-days" id="free-days" type="button" hidden>🎁 Пригласите друга - Вам обоим +3 дня бесплатно</button>
+      </div>
+    </section>
+    </main>
+
+    <main class="page page-speed">
+      <div class="sp-head">
+        <div class="sp-title">ЗАМЕР СКОРОСТИ</div>
+      </div>
+      <div class="gauge">
+        <svg viewBox="0 0 300 270" class="gauge-svg">
+          <defs>
+            <linearGradient id="gFill" x1="0" y1="1" x2="1" y2="0">
+              <stop offset="0" stop-color="#8a5f18"/><stop offset=".5" stop-color="#e9bf5c"/><stop offset="1" stop-color="#fff0bd"/>
+            </linearGradient>
+            <filter id="gBlur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="5"/></filter>
+          </defs>
+          <g id="g-ticks"></g>
+          <circle class="g-track" cx="150" cy="150" r="118" stroke-dasharray="556.062 741.416" transform="rotate(135 150 150)"/>
+          <circle class="g-fill-glow" id="g-fill-glow" cx="150" cy="150" r="118" stroke-dasharray="0.001 741.416" transform="rotate(135 150 150)" filter="url(#gBlur)"/>
+          <circle class="g-fill" id="g-fill" cx="150" cy="150" r="118" stroke-dasharray="0.001 741.416" transform="rotate(135 150 150)"/>
+          <g class="g-pulses" id="g-pulses">
+            <circle class="g-pulse-glow" cx="150" cy="150" r="118" filter="url(#gBlur)"/>
+            <circle class="g-pulse" cx="150" cy="150" r="118"/>
+            <circle class="g-pulse-glow" cx="150" cy="150" r="118" filter="url(#gBlur)"/>
+            <circle class="g-pulse" cx="150" cy="150" r="118"/>
+            <circle class="g-pulse-glow" cx="150" cy="150" r="118" filter="url(#gBlur)"/>
+            <circle class="g-pulse" cx="150" cy="150" r="118"/>
+          </g>
+          <g id="g-labels"></g>
+          <circle class="g-tip-glow" id="g-tip-glow" r="10" cx="66.561" cy="233.439" filter="url(#gBlur)"/>
+          <circle class="g-tip" id="g-tip" r="4.5" cx="66.561" cy="233.439"/>
+        </svg>
+        <canvas class="g-sparks" id="g-sparks"></canvas>
+        <div class="g-readout">
+          <b id="sp-val">0</b>
+          <span id="sp-unit">Мбит/с</span>
+          <em id="sp-phase">готов к замеру</em>
+        </div>
+      </div>
+      <div class="sp-grid">
+        <div class="sp-m" id="m-ping"><small>Пинг</small><b><span id="r-ping">—</span><i>мс</i></b></div>
+        <div class="sp-m" id="m-jit"><small>Джиттер</small><b><span id="r-jit">—</span><i>мс</i></b></div>
+        <div class="sp-m" id="m-down">
+          <small><svg viewBox="0 0 24 24"><path d="M12 4v13M6.5 11.5L12 17l5.5-5.5"/></svg>Загрузка</small>
+          <b><span id="r-down">—</span><i>Мбит/с</i></b>
+        </div>
+        <div class="sp-m" id="m-up">
+          <small><svg viewBox="0 0 24 24"><path d="M12 20V7M6.5 12.5L12 7l5.5 5.5"/></svg>Отдача</small>
+          <b><span id="r-up">—</span><i>Мбит/с</i></b>
+        </div>
+      </div>
+      <button class="gold-btn sp-btn" id="sp-btn" type="button"><span id="sp-btn-t">НАЧАТЬ ЗАМЕР</span></button>
+      <div class="sp-note" id="sp-note"></div>
+    </main>
+
+    <main class="page page-settings">
+      <div class="sp-head"><div class="sp-title">НАСТРОЙКИ</div><div class="sp-server" id="st-hint">часть функций работает в приложении</div></div>
+      <div class="st-scroll">
+        <div class="st-sec">ПОДКЛЮЧЕНИЕ</div>
+        <div class="st-group">
+        <div class="st-row is-app" id="st-auto" role="button">
+          <div class="st-txt"><b>Открытие приложения</b><small>После перезагрузки. VPN включаете вы</small></div>
+          <span class="st-tog"><i></i></span><span class="st-app"><svg class="st-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="1.5"/><path d="M8 10.5V8a4 4 0 018 0v2.5"/></svg><span>в приложении</span></span>
+        </div>
+        <div class="st-row is-app" id="st-reconnect" role="button">
+          <div class="st-txt"><b>Переподключение при обрыве</b><small>Метро, смена сети - связь восстановится сама</small></div>
+          <span class="st-tog"><i></i></span><span class="st-app"><svg class="st-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="1.5"/><path d="M8 10.5V8a4 4 0 018 0v2.5"/></svg><span>в приложении</span></span>
+        </div>
+        <div class="st-row is-app" id="st-kill" role="button">
+          <div class="st-txt"><b>Kill Switch</b><small>Если VPN упал - интернет на паузе, ничего не утечёт</small></div>
+          <span class="st-tog"><i></i></span><span class="st-app"><svg class="st-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="1.5"/><path d="M8 10.5V8a4 4 0 018 0v2.5"/></svg><span>в приложении</span></span>
+        </div>
+        <div class="st-row" id="st-srv" role="button">
+          <div class="st-txt"><b>Сервер</b><small><span class="st-val" id="st-srv-val">Авто</span> · <span id="st-srv-hint">лучший по проверкам</span></small></div>
+          <svg class="chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+        </div>
+        <div class="st-row" id="st-proto" role="button">
+          <div class="st-txt"><b>Протокол</b><small><span class="st-val" id="st-proto-val">Выберите подключение</span> · <span id="st-proto-hint">Выберите подходящий протокол</span></small></div>
+          <svg class="chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+        </div>
+        </div>
+
+        <div class="st-sec">ЗАЩИТА И МАРШРУТЫ</div>
+        <div class="st-group">
+        <div class="st-row" id="st-ru" aria-label="Российские сервисы всегда напрямую">
+          <div class="st-txt"><b>Российские сервисы всегда напрямую</b><small>Банки, Госуслуги, Ozon, Wildberries и Авито исключены из VPN автоматически</small></div>
+          <span class="st-tog is-on" aria-hidden="true"><i></i></span>
+        </div>
+        <div class="st-row is-app" id="st-phish" role="button">
+          <div class="st-txt"><b>Защита от мошеннических сайтов</b><small>Блокирует фишинг и вредоносные ссылки</small></div>
+          <span class="st-tog"><i></i></span><span class="st-app"><svg class="st-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="1.5"/><path d="M8 10.5V8a4 4 0 018 0v2.5"/></svg><span>в приложении</span></span>
+        </div>
+          <div class="st-row st-ads is-app" id="st-ads">
+            <div class="st-txt"><b>Блокировка рекламы</b><small>Выберите уровень</small></div>
+            <span class="st-app"><svg class="st-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="1.5"/><path d="M8 10.5V8a4 4 0 018 0v2.5"/></svg><span>в приложении</span></span>
+            <div class="st-seg" id="st-seg">
+              <button type="button" data-l="0">Выкл</button>
+              <button type="button" data-l="1" class="is-on">Базовый</button>
+              <button type="button" data-l="2">Усиленный</button>
+              <button type="button" data-l="3">Максимум</button>
+            </div>
+            <p class="st-ads-desc" id="st-ads-desc"></p>
+          </div>
+          <!-- 30.09 (владелец): «Сегодня заблокировано» и исключения сайтов - из «Не работает?» сюда, к блокировке рекламы -->
+          <div class="st-row st-dns" id="st-dns" hidden>
+              <!-- 02.10 03:25 (владелец): вместо «Сегодня заблокировано» - график по дням, полоска периода, смены уровня -->
+              <div class="dnsg" id="st-dns-chart"></div>
+              <div class="st-dns-acts" hidden><button type="button" id="st-dns-ad">Реклама на этом сайте</button><button type="button" id="st-dns-broken">Сайт сломался</button></div>
+              <div class="st-dns-add" hidden><input id="st-dns-in" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Сайт не открывается? Впишите адрес"><button type="button" id="st-dns-btn">Открыть</button></div>
+              <div class="st-dns-list" id="st-dns-list" hidden></div>
+            </div>
+        </div>
+
+        <div class="st-sec">ВНЕШНИЙ ВИД</div>
+        <div class="st-group">
+          <!-- 02.10 03:14 (владелец): тема - тёмная (по умолчанию) / светлая (слоновая кость + тёмное золото) -->
+          <div class="st-row st-anim" id="st-theme">
+            <div class="st-txt"><b>Тема</b><small>Светлая - удобнее днём на ярком солнце</small></div>
+            <div class="st-seg st-seg2" id="st-theme-seg">
+              <button type="button" data-t="dark">Тёмная</button>
+              <button type="button" data-t="light">Светлая</button>
+            </div>
+            <div class="st-lpal st-dpal" id="st-dpal" hidden>
+              <button type="button" data-q="classic"><i style="background:linear-gradient(135deg,#000 50%,#e3bd62 50%)"></i>Классика</button>
+              <button type="button" data-q="midnight"><i style="background:linear-gradient(135deg,#0b1430 50%,#f1c25e 50%)"></i>Полночь</button>
+              <button type="button" data-q="emerald"><i style="background:linear-gradient(135deg,#08261c 50%,#e9c15a 50%)"></i>Изумруд</button>
+              <button type="button" data-q="bordeaux"><i style="background:linear-gradient(135deg,#2a0b13 50%,#e8a27c 50%)"></i>Бордо</button>
+            </div>
+            <div class="st-lpal" id="st-lpal" hidden>
+              <button type="button" data-p="champagne"><i style="background:linear-gradient(135deg,#f4ecdd 50%,#c4912c 50%)"></i>Шампань</button>
+              <button type="button" data-p="white"><i style="background:linear-gradient(135deg,#ffffff 50%,#111 50%)"></i>Белое золото</button>
+              <button type="button" data-p="graphite"><i style="background:linear-gradient(135deg,#e9e7e2 50%,#16181b 50%)"></i>Графит</button>
+            </div>
+          </div>
+          <div class="st-row st-anim" id="st-anim">
+            <div class="st-txt"><b>Анимация</b><small>Если телефон тормозит или быстро садится батарея - облегчите</small></div>
+            <div class="st-seg" id="st-anim-seg">
+              <button type="button" data-a="none">Минимум</button>
+              <button type="button" data-a="lite">Облегчённая</button>
+              <button type="button" data-a="full">Полная</button>
+            </div>
+            <p class="st-ads-desc" id="st-anim-desc"></p>
+          </div>
+        </div>
+
+        <div class="st-sec">УВЕДОМЛЕНИЯ</div>
+        <div class="st-group">
+        <div class="st-row" id="st-remind" role="button">
+          <div class="st-txt"><b>Напоминание о подписке</b><small id="st-remind-sub">За 3 дня до окончания - сообщение придёт в Telegram</small></div>
+          <span class="st-tog is-on is-locked-on"><i></i></span>
+        </div>
+        <!-- 02.10 (владелец): за сколько дней напоминать - полоска как у «Анимации» -->
+        <div class="st-row st-anim" id="st-remind-days">
+          <div class="st-seg" id="st-remind-seg">
+            <button type="button" data-d="1">За 1 день</button>
+            <button type="button" data-d="3" class="is-on">За 3 дня</button>
+            <button type="button" data-d="7">За 7 дней</button>
+          </div>
+        </div>
+        </div>
+
+        <div class="st-sec">ДАННЫЕ</div>
+        <div class="st-group">
+        <div class="st-row is-app" id="st-traffic" role="button">
+          <div class="st-txt"><b>Статистика трафика</b><small>Сколько данных прошло через VPN</small></div>
+          <span class="st-app"><svg class="st-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="1.5"/><path d="M8 10.5V8a4 4 0 018 0v2.5"/></svg><span>в приложении</span></span>
+        </div>
+        <div class="st-row" id="st-devices" role="button">
+          <div class="st-txt"><b>Мои устройства</b><small>До 5 устройств на один ключ</small></div>
+          <span class="st-soon" id="st-dev-count">—</span>
+        </div>
+        </div>
+
+        <!-- 02.10 03:16 (владелец): «Чат с поддержкой» убран - всё общение через «Не работает!»; здесь только выход -->
+        <div class="st-sec">АККАУНТ</div>
+        <div class="st-group" id="st-acc"></div>
+        <!-- 01.10 18:11 (владелец): версия и «Что нового» - в Настройках, в самом низу -->
+        <div class="st-sec">О ПРИЛОЖЕНИИ</div>
+        <div class="st-group">
+        <div class="st-row" id="st-ver" role="button">
+          <div class="st-txt"><b>Что нового</b><small>Версия <span id="st-ver-val">—</span></small></div>
+          <span class="st-new" id="st-ver-new" hidden>новое</span>
+          <svg class="chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+        </div>
+        <button class="st-update-btn" id="st-check-update" type="button">
+          <span>ПРОВЕРИТЬ ОБНОВЛЕНИЕ</span><small>Установить последнюю версию</small>
+        </button>
+        </div>
+        <!-- Семь флагов в порядке сайта. Нажатие выбирает черновик; язык меняется только кнопкой сохранения. -->
+        <div class="st-sec">Выберите язык</div>
+        <div class="st-group">
+          <div class="st-row st-lang-card" id="st-lang">
+            <div class="st-txt lang-copy">
+              <b>Язык приложения</b>
+              <small id="st-lang-state" data-noi18n>Русский</small>
+            </div>
+            <div class="st-seg lang-flags" id="st-lang-seg" role="radiogroup" aria-label="Выберите язык">
+              <button type="button" data-lang="ru" role="radio" aria-checked="false" aria-label="Русский" title="Русский" lang="ru" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#fff" d="M0 0h24v16H0z"/><path fill="#1c57a5" d="M0 5.34h24v5.33H0z"/><path fill="#d52b1e" d="M0 10.67h24V16H0z"/></svg>
+                </span>
+              </button>
+              <button type="button" data-lang="zh" role="radio" aria-checked="false" aria-label="中文" title="中文" lang="zh-CN" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#de2910" d="M0 0h24v16H0z"/><path fill="#ffde00" d="m6.2 2.2.7 1.5 1.6.2-1.2 1.1.3 1.6-1.4-.8-1.4.8.3-1.6-1.2-1.1 1.6-.2z"/><circle cx="11" cy="3" r=".55" fill="#ffde00"/><circle cx="12.5" cy="5" r=".55" fill="#ffde00"/><circle cx="11.8" cy="7.4" r=".55" fill="#ffde00"/><circle cx="9.4" cy="8.6" r=".55" fill="#ffde00"/></svg>
+                </span>
+              </button>
+              <button type="button" data-lang="en" role="radio" aria-checked="false" aria-label="English" title="English" lang="en" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#21468b" d="M0 0h24v16H0z"/><path d="m0 0 24 16M24 0 0 16" fill="none" stroke="#fff" stroke-width="3.2"/><path d="m0 0 24 16M24 0 0 16" fill="none" stroke="#cf142b" stroke-width="1.2"/><path d="M12 0v16M0 8h24" fill="none" stroke="#fff" stroke-width="4.2"/><path d="M12 0v16M0 8h24" fill="none" stroke="#cf142b" stroke-width="2.2"/></svg>
+                </span>
+              </button>
+              <button type="button" data-lang="tg" role="radio" aria-checked="false" aria-label="Тоҷикӣ" title="Тоҷикӣ" lang="tg" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#cc0000" d="M0 0h24v5.4H0z"/><path fill="#fff" d="M0 5.4h24v5.2H0z"/><path fill="#006600" d="M0 10.6h24V16H0z"/><path d="M9.3 7.9h5.4v1.5H9.3zM12 5.9l1 1.2-1 1.2-1-1.2z" fill="#f2c94c"/><circle cx="12" cy="5.2" r=".65" fill="#f2c94c"/></svg>
+                </span>
+              </button>
+              <button type="button" data-lang="uz" role="radio" aria-checked="false" aria-label="O‘zbekcha" title="O‘zbekcha" lang="uz" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#0099b5" d="M0 0h24v6H0z"/><path fill="#fff" d="M0 6h24v4H0z"/><path fill="#1eb53a" d="M0 10h24v6H0z"/><path d="M0 5.6h24v.8H0zM0 9.6h24v.8H0z" fill="#ce1126"/><circle cx="4.2" cy="3.2" r="2" fill="#fff"/><circle cx="5.2" cy="3.2" r="1.45" fill="#0099b5"/><g fill="#fff"><circle cx="7.3" cy="1.6" r=".35"/><circle cx="8.5" cy="2.5" r=".35"/><circle cx="8.5" cy="3.8" r=".35"/><circle cx="7.3" cy="4.7" r=".35"/><circle cx="6.2" cy="3.1" r=".35"/></g></svg>
+                </span>
+              </button>
+              <button type="button" data-lang="hi" role="radio" aria-checked="false" aria-label="हिन्दी" title="हिन्दी" lang="hi" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#ff9933" d="M0 0h24v5.34H0z"/><path fill="#fff" d="M0 5.34h24v5.33H0z"/><path fill="#138808" d="M0 10.67h24V16H0z"/><circle cx="12" cy="8" r="2.15" fill="none" stroke="#000080" stroke-width=".65"/><path d="M12 5.85v4.3M9.85 8h4.3m-3.7-1.5 3.1 3m0-3-3.1 3" stroke="#000080" stroke-width=".25"/><circle cx="12" cy="8" r=".4" fill="#000080"/></svg>
+                </span>
+              </button>
+              <button type="button" data-lang="fa" role="radio" aria-checked="false" aria-label="دری" title="دری" lang="fa-AF" data-noi18n>
+                <span class="lang-flag" aria-hidden="true">
+                  <svg viewBox="0 0 24 16"><path fill="#000" d="M0 0h8v16H0z"/><path fill="#d32011" d="M8 0h8v16H8z"/><path fill="#007a36" d="M16 0h8v16h-8z"/><circle cx="12" cy="7.5" r="2.3" fill="none" stroke="#fff" stroke-width=".65"/><path d="M12 5.2c1.3 0 2.3 1 2.3 2.3M12 10c-1.3 0-2.3-1-2.3-2.2" fill="none" stroke="#fff" stroke-width=".55"/></svg>
+                </span>
+              </button>
+            </div>
+            <button type="button" class="lang-save" id="st-lang-save" disabled>
+              <span class="lang-save-label">Сохранить язык</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <main class="page page-help">
+      <div class="sp-head"><div class="sp-title">НЕ РАБОТАЕТ?</div><div class="sp-server hp-sub">Проверка на этом устройстве</div></div>
+      <div class="hp-scroll">
+        <section class="hp-doctor hp-idle">
+          <div class="hp-heading"><svg class="help-lens" aria-hidden="true" viewBox="0 0 48 48">
+          <defs>
+            <linearGradient id="help-metal" x1="0" x2=".8" y1="0" y2="1">
+              <stop stop-color="#fff3c9"/><stop offset=".52" stop-color="#edc16e"/><stop offset="1" stop-color="#b27c30"/>
+            </linearGradient>
+          </defs>
+          <g stroke="url(#help-metal)" stroke-linejoin="round" stroke-linecap="round" fill="none">
+            <path d="M31 31l11 11" stroke-width="5"/>
+            <circle cx="20" cy="20" r="15.5" stroke-width="2.4" fill="#edc16e" fill-opacity=".06"/>
+            <path d="M20 10.5q4 2.8 8 3.3v5.5q0 6.6-8 11-8-4.4-8-11v-5.5q4-.5 8-3.3Z" stroke-width="2"/>
+            <path d="m16.5 20 2.5 2.5 5-5.5" stroke-width="2.3" stroke="#ffe2a1"/>
+          </g>
+        </svg><span id="hp-stage">Диагностика</span></div>
+          <div class="hp-track" id="hp-progress" role="progressbar" aria-label="Ход диагностики" aria-valuemin="0" aria-valuemax="20"><i></i></div>
+          <div id="hp-result" role="status">Проверяем связь…</div>
+          <ul id="hp-signals" aria-label="Результаты диагностики"></ul>
+          <small id="hp-facts"></small>
+          <label id="hp-ai" hidden><input type="checkbox" id="hp-consent"> Разрешить DeepSeek разобрать признаки сбоя без текста и фото при отправке отчёта</label>
+          <div><button id="hp-remedy" hidden type="button"></button><button id="hp-check" type="button">Провести диагностику</button>
+          <button id="hp-report" hidden type="button">Отправить отчёт</button></div>
+        </section>
+        <details class="hp-extra" id="hp-local" hidden>
+          <summary>Проверки на устройстве</summary>
+          <p></p><button hidden type="button" class="gold-btn"></button><dl></dl>
+        </details>
+        <details class="hp-extra" id="hp-extra" hidden>
+          <summary>Дополнить обращение</summary>
+        <textarea class="hp-text" id="hp-text" maxlength="1000" placeholder="Напишите, что не работает (можно коротко)"></textarea>
+        <div class="hp-left" id="hp-left"></div>
+        <div class="hp-shots" id="hp-shots"></div>
+        <label class="hp-add" id="hp-add" for="hp-file"><input class="hp-file" type="file" id="hp-file" accept="image/*" multiple aria-label="Выбрать фотографии">
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4.5 3.5 3 3-2.5 4.5 4"/></svg>
+          <span>Загрузить фото</span></label>
+        <button class="gold-btn hp-send" id="hp-send" type="button"><span>ОТПРАВИТЬ</span></button>
+        <div class="hp-track" id="hp-upload" role="progressbar" aria-label="Отправка обращения"></div>
+        <p class="hp-note" id="hp-note">Текст и фото получит поддержка INSELLERS.</p>
+        </details>
+      </div>
+    </main>
+
+    <nav class="tabs">
+      <button class="tab is-active" type="button" data-go="home">
+        <svg viewBox="0 0 24 24"><path d="M4 10.5L12 4l8 6.5V20h-5.5v-5.5h-5V20H4z"/></svg><span>Главная</span>
+      </button>
+      <button class="tab" type="button" data-go="speed">
+        <svg viewBox="0 0 24 24"><path d="M4.5 17a8 8 0 1115 0"/><path d="M12 14l3.8-5"/><circle cx="12" cy="14" r="1.3"/></svg><span>Скорость</span>
+      </button>
+      <button class="tab" type="button" data-go="help">
+        <svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"/></svg><span>Не работает!</span>
+      </button>
+      <button class="tab" type="button" data-go="settings">
+        <svg viewBox="0 0 24 24"><path d="M19.45 10.49 L21.52 10.76 L21.52 13.24 L19.45 13.51 A7.6 7.6 0 0 1 18.33 16.20 L19.61 17.85 L17.85 19.61 L16.20 18.33 A7.6 7.6 0 0 1 13.51 19.45 L13.24 21.52 L10.76 21.52 L10.49 19.45 A7.6 7.6 0 0 1 7.80 18.33 L6.15 19.61 L4.39 17.85 L5.67 16.20 A7.6 7.6 0 0 1 4.55 13.51 L2.48 13.24 L2.48 10.76 L4.55 10.49 A7.6 7.6 0 0 1 5.67 7.80 L4.39 6.15 L6.15 4.39 L7.80 5.67 A7.6 7.6 0 0 1 10.49 4.55 L10.76 2.48 L13.24 2.48 L13.51 4.55 A7.6 7.6 0 0 1 16.20 5.67 L17.85 4.39 L19.61 6.15 L18.33 7.80 A7.6 7.6 0 0 1 19.45 10.49 Z"/><circle cx="12" cy="12" r="3.3"/></svg><span>Настройки</span>
+      </button>
+    </nav>
+    <!-- 29.09 (владелец): постоянный баннер в самом низу, под вкладками (js/banner.js) -->
+    <!-- место под баннер занято сразу (свой баннер), чтобы экран не дёргался при загрузке; сеть подменяет его, когда отдаст рекламу -->
+    <div class="ad-bar" id="ad-bar"></div>
+  </div>
+
+  <script defer src="/js/applog.js?v=447a9cc592"></script>
+  <script defer src="/js/dialog.js?v=4ae0d478"></script>
+  <script src="/js/webupdate.js?v=c2edcaed8b" defer></script>
+  <script defer src="/js/worldmap.js?v=232724ea"></script>
+  <script defer src="/js/animthrottle.js?v=972c4d62"></script>
+  <script defer src="/js/device-settings.js?v=c42aff62"></script>
+  <script defer src="/js/app.js?v=2130ca5f5419"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="qrcode" src="/js/qrcode.js?v=4c79be16"></script>
+  <script defer src="/js/intro.js?v=aa7a32e9"></script>
+  <script defer src="/js/transport.js?v=495c668dd4df"></script>
+  <script defer src="/js/home.js?v=ee6b47a583"></script>
+  <script defer src="/js/link.js?v=5d4becbe"></script>
+  <script defer src="/js/btnrun.js?v=066c8dfc"></script>
+  <script defer src="/js/speed.js?v=ceec033d"></script>
+  <script defer src="/js/settings.js?v=57b90effbff7"></script>
+  <script defer src="/js/segfx.js?v=0e6fa9c4"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="incy-qr" src="/js/incy-qr.js?v=3a89e2d4"></script>
+
+  <script data-ad-cdn src="/js/ad-context.js"></script>
+  <script data-ad-cdn src="/js/house-video.js"></script>
+  <script data-ad-cdn src="/js/ads.js"></script>
+  <script data-ad-cdn src="/js/banner.js"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="servers" src="/js/servers.js?v=f81f17e1"></script>
+  <script defer src="/js/help.js?v=6f53df76cebd"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="download" src="/js/download.js?v=b55bba55"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="update" src="/js/update.js?v=36eba71a53e8"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="eye" src="/js/eye.js?v=c07618b5"></script>
+  <script type="application/x-ins-lazy" data-lazy="admin" src="/js/admin.js?v=f529f949ec4c"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="announcements" src="/js/announcements.js?v=69a52b87"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="rumap" src="/js/rumap.js?v=d2c48951"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="live" src="/js/live.js?v=2d6ea58b"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="time-gift" src="/js/time-gift.js?v=7fda7759"></script>
+  <script type="application/x-ins-lazy-defer" data-lazy-module="ref" src="/js/ref.js?v=739de58d"></script>
+<script>(function(){function go(){setTimeout(function(){var q=document.querySelectorAll("script[type=\"application/x-ins-lazy-defer\"][src]");for(var i=0;i<q.length;i++){var m=q[i],s=document.createElement("script");s.src=m.getAttribute("src");s.async=false;m.removeAttribute("src");m.parentNode.insertBefore(s,m)}},0)}document.readyState==="loading"?document.addEventListener("DOMContentLoaded",go,{once:true}):go()})();</script>
+</body>
+</html>

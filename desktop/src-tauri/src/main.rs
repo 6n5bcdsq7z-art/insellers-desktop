@@ -774,10 +774,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
     // Окно открывается с локальной заставки (dist/index.html): «Идёт подключение» с анимацией.
     // Она ждёт, пока сервер станет доступен, и сама уходит на страницу приложения. Раньше окно
     // сразу грузило сайт — после перезагрузки без интернета оставался белый экран навсегда.
-    let start = if app.asset_resolver().get("home.html".into()).is_some() {
-        "home.html?app=desktop"
-    } else { "index.html" };
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(start.into()));
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
     // 27.09 (владелец, п.15 - реклама на ПК): WKWebView на Mac шлёт UA без «Version/… Safari/…» - рекламные сети считают
     // такой браузер ненастоящим и не отдают показ (28 «nofill» из 28). Ставим UA обычного Safari той же платформы.
     #[cfg(target_os = "macos")]
@@ -1258,7 +1255,9 @@ async fn home_account(window: tauri::WebviewWindow) -> Result<(u16,String),Strin
 }
 
 #[tauri::command]
-fn home_state() -> String { vpn::home_state() }
+fn home_available(app: AppHandle) -> bool {
+    app.asset_resolver().get("home.html".into()).is_some()
+}
 
 #[tauri::command]
 async fn vpn_connect(app: AppHandle) -> Result<(), String> { vpn_connect_mode(app, true).await }
@@ -1498,7 +1497,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(vpn::VpnState::default())
         .invoke_handler(tauri::generate_handler![login, logout, set_token, open_external, check_update, vpn_connect, vpn_disconnect,
-                                                 page_alive, page_failed, page_crashed, server_ok, splash_report, home_state, home_account])
+                                                 page_alive, page_failed, page_crashed, server_ok, splash_report, home_available, home_account])
         .on_window_event(|window, event| {
             // закрытие окна — сворачиваем в трей, VPN продолжает работать; выход — через меню значка
             if let tauri::WindowEvent::CloseRequested { api, .. } = event { let _ = window.hide(); api.prevent_close(); }

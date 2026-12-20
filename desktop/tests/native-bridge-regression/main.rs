@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 const HOST:&str="vpn.insellers.su";
 fn prefs()->serde_json::Value{serde_json::json!({})}
+fn pref_lang()->String{"ru".into()}
 fn install_id()->String{"fixture".into()}
 fn host_model()->String{"fixture".into()}
 fn guest_until()->u64{0}

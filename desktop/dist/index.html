@@ -58,16 +58,6 @@ html[data-theme="light"] .st{color:#4a3a18}
 html[data-theme="light"] .sub{color:#6e6250}
 html[data-theme="light"] .dots i{background:#9a6c1c}
 html[data-theme="light"] .bar{background:rgba(138,95,24,.15)}
-
-body.local {overflow:auto;justify-content:flex-start;padding:clamp(16px,7vh,72px) 0}
-.local .orb{width:min(26vw,17vh);height:min(26vw,17vh)}
-.local .bar,.local .dots{display:none}
-.local #rep,.local #mac-install,.local #repn{position:static;transform:none;margin:12px auto;flex-shrink:0}
-#local-action{width:min(86%,390px);min-height:62px;border:1px solid #ffdfa2;border-radius:17px;
-background:linear-gradient(112deg,#ffdf94,#fff3cb 42%,#eeb447);color:#271b07;font:600 17px system-ui;
-box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:pointer;margin:14px auto;transition:transform .15s}
-#local-action:active{transform:translateY(4px)}
-#local-action:disabled{filter:grayscale(.65)}
 </style>
 <script>
 // Семь языков локальной заставки. Словарь приходит из приложения вместе с языком,
@@ -174,7 +164,6 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
   <div class="st"><span id="st">Идёт подключение</span><span class="dots"><i></i><i></i><i></i></span></div>
   <p class="sub" id="sub"></p>
   <div class="bar"></div>
-  <button id="local-action" hidden disabled></button>
   <!-- 30.09 (владелец): как на Android - кнопка отчёта сразу, через 8 с - пояснение; после отправки - зелёная «Отчёт отправлен ✓» -->
   <button type="button" class="rep" id="rep" hidden>Провести диагностику</button>
   <button type="button" id="mac-install" hidden>Скачать обновление для Mac</button>
@@ -218,41 +207,15 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
   function say(a, b) { if (st.textContent !== a) st.textContent = a; if (sub.textContent !== b) sub.textContent = b; }
 
   var diagnosing = false, retryNavigation;
-  var action = document.getElementById('local-action'), state = '', revision = 0;
-  function paint(value) {
-    state = value;
-    var active = state === 'connected', pending = state === 'connecting';
-    action.disabled = !state || state === 'stopping';
-    action.textContent = active ? (en?'Stop':'Остановить') : pending ? (en?'Cancel':'Отменить') :
-      state === 'stopping' ? (en?'Stopping…':'Отключение…') : (en?'Connect':'Подключить');
-    if (!action.hidden) say(active ? (en?'Connected':'Подключено') :
-      pending ? (en?'Connecting…':'Подключение…') :
-      state === 'error' ? (en?'Connection failed':'Не удалось подключиться') :
-      (en?'Local mode':'Локальный режим'),
-      en?'Using saved settings. Retrying website…':'Сохранённые настройки · Ждём ответа сайта');
+  function showBundledHome() {
+    if (done || !TI || !TI.invoke) return;
+    TI.invoke('home_available').then(function(available) {
+      if (!available || done) return;
+      done = true;
+      location.replace('/home.html?app=desktop');
+    }).catch(function(){ /* keep the original retry loop */ });
   }
-  window.addEventListener('ins:vpn', function(e) { revision++; paint(e.detail.state); });
-  function localHome() {
-    if (done || !TI || !TI.invoke || !action.hidden) return;
-    var ticket = revision;
-    TI.invoke('home_state').then(function(value) {
-      if (done) return;
-      document.body.classList.add('local');
-      action.hidden = false;
-      paint(ticket === revision ? value || 'disconnected' : state);
-    }).catch(function(){ /* keep the original diagnostics screen */ });
-  }
-  setTimeout(localHome, 1400);
-  action.onclick = function() {
-    if (done || action.disabled) return;
-    var stop = state === 'connected' || state === 'connecting', ticket = ++revision;
-    paint(stop?'stopping':'connecting');
-    TI.invoke(stop?'vpn_disconnect':'vpn_connect').then(function(){
-      if (revision === ticket) return TI.invoke('home_state').then(function(value){
-        if (revision === ticket) paint(value || 'disconnected');
-      });
-    }).catch(function(){ if (revision === ticket) paint('error'); });
-  };
+  setTimeout(showBundledHome, 1800);
   function go() {
     if (done) return; done = true;
     say(window.T('Загружаем'), '');
@@ -286,8 +249,7 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
   }
 
   function status() {
-    if (fails) localHome();
-    if (!action.hidden) { paint(state); return; }
+    if (fails) showBundledHome();
     var off = navigator.onLine === false;
     document.body.classList.toggle('off', off);
     if (off) say(window.T('Ждём интернет'), window.T('Подключите Wi-Fi или раздачу с телефона — приложение откроется само'));
