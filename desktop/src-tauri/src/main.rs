@@ -1104,6 +1104,9 @@ fn swap_token(app: &AppHandle, token: &str) {
 }
 
 #[tauri::command]
+fn home_state() -> String { vpn::home_state() }
+
+#[tauri::command]
 async fn vpn_connect(app: AppHandle) -> Result<(), String> { vpn_connect_mode(app, true).await }
 
 static CONNECT_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1354,7 +1357,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(vpn::VpnState::default())
         .invoke_handler(tauri::generate_handler![login, logout, set_token, open_external, check_update, vpn_connect, vpn_disconnect,
-                                                 page_alive, page_failed, page_crashed, server_ok, splash_report])
+                                                 page_alive, page_failed, page_crashed, server_ok, splash_report, home_state])
         .on_window_event(|window, event| {
             // закрытие окна — сворачиваем в трей, VPN продолжает работать; выход — через меню значка
             if let tauri::WindowEvent::CloseRequested { api, .. } = event { let _ = window.hide(); api.prevent_close(); }

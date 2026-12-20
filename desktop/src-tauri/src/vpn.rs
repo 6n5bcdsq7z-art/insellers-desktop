@@ -1344,6 +1344,10 @@ fn publish_status(state: &str, msg: &str, code: &str, path: &str, connection_wan
     *PUBLIC_STATUS.lock().unwrap() = (state.into(), msg.into(), code.into(), path.into());
     Some(status_message(state, msg, code, path))
 }
+pub(crate) fn home_state() -> String {
+    PUBLIC_STATUS.lock().unwrap().0.clone()
+}
+
 pub(crate) fn replay_status_script() -> String {
     let s = PUBLIC_STATUS.lock().unwrap();
     status_message(if s.0.is_empty() { "disconnected" } else { &s.0 }, &s.1, &s.2, &s.3)
