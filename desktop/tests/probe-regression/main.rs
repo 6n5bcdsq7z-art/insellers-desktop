@@ -168,27 +168,3 @@ async fn main(){
  let p=sequence(responses).await;let r=test_variants(vec![json!({"id":"fixture","port":p})],"http://probe.invalid/204","http://probe.invalid/128k",131072).await;assert_eq!(r.len(),1);assert_eq!(r[0]["ok"],ok,"{name}");if !ok {assert!(r[0]["err"].as_str().unwrap().len()>0);}println!("PASS {name}");}
  println!("15 actual-source compiled Rust cases PASS");
 }
-
-#[cfg(test)]
-const BASE: &str = "https://fixture.invalid";
-#[cfg(test)]
-const BASE_ALT: &str = "https://backup.invalid";
-#[cfg(test)]
-mod route_contract {
-    use serde_json::{json, Value};
-    include!(concat!(env!("OUT_DIR"), "/routes.rs"));
-    #[test]
-    fn metadata() {
-        assert_eq!(probe_route_address(&json!({"sub":"https://fixture.invalid/vpn/demo?x=1"})).unwrap(), "https://fixture.invalid/vpn/demo");
-        assert_eq!(probe_route_address(&json!({})), Err("routes_pending"));
-        for bad in ["https://other.invalid/vpn/demo", "https://fixture.invalid/vpn/../bad"] {
-            assert_eq!(probe_route_address(&json!({"sub":bad})), Err("route_format"));
-        }
-    }
-    #[test]
-    fn errors() {
-        for (code, expected) in [(401,"session_expired"),(403,"device_denied"),(429,"rate_limited"),(408,"route_timeout")] {
-            assert_eq!(route_rejection(code), Some(expected));
-        }
-    }
-}

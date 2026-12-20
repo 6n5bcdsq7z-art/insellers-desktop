@@ -751,7 +751,7 @@ pub async fn tunnel_check() -> (bool, u64, String) {
 
 static LAST_FORCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-// Recovery remains cancellable during backoff.
+/// Переподключение с повтором: сети ещё нет (сразу после сна) - не сдаёмся ошибкой, повтор раз в 30 с до 10 мин.
 // Transport teardown during a retry must not cancel the user's reconnect
 // intent. Explicit Stop and a newer manual Connect invalidate this epoch.
 static RECONNECT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -779,15 +779,12 @@ fn reconnect_retry(app: &AppHandle, t_ev: u64, reason: &'static str) {
                     if ok { notify(&b, "connected", "Соединение восстановлено"); return; }
                     if matches!(reason, "wake" | "net" | "tun_lost") {
                         notify(&b, "connecting", "Восстанавливаем соединение…");
-                        std::thread::sleep(Duration::from_secs(if i < 3 { 2 } else { 15 }));
+                        std::thread::sleep(Duration::from_secs(if i < 3 { 5 } else { 30 }));
                         continue;
                     }
                     // The core being alive alone is not a working connection.
                     notify(&b, "error", "Не удалось восстановить связь. Попробуйте другой протокол.");
                     return;
-                }
-                Err(e) if e == "BUSY" && matches!(reason, "wake" | "net" | "tun_lost") && i < 5 => {
-                    std::thread::sleep(Duration::from_secs(1));
                 }
                 Err(e) if e == "CANCELLED" || e == "BUSY" => return,
                 Err(e) if e.starts_with("OTHER_VPN:") => {
@@ -797,48 +794,41 @@ fn reconnect_retry(app: &AppHandle, t_ev: u64, reason: &'static str) {
                 Err(e) => {
                     if i == 0 { crate::remote_log("vpn.reconnect_wait", json!({"reason": reason, "err": e.chars().take(120).collect::<String>()})); }
                     notify(&b, "connecting", "Нет сети - ждём и переподключаемся…");
-                    std::thread::sleep(Duration::from_secs(if i < 4 { 1 << i } else if i < 20 { 15 } else { 30 }));
+                    std::thread::sleep(Duration::from_secs(if i < 3 { 3 << i } else if i < 20 { 30 } else { 120 }));
                 }
             }
         }
     });
 }
 
-/// Пробуждение системы или смена сети. Только последняя проверка может начать восстановление.
+/// Пробуждение системы / смена сети: через 3 с проверка через туннель (2 попытки); не прошла - «Переподключаемся…» и полное
+/// переподключение по Автовыбору (новое ядро и TUN), не чаще раза в 60 с. Итог - vpn.wake_ok / vpn.wake_reconnect (секунды от события).
 fn wake_recover(app: &AppHandle, gen: u32, reason: &'static str) {
-    use std::sync::atomic::Ordering::SeqCst;
-    static CHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if cur_gen(app) != gen || !wanted(app) { return; }
-    let epoch = RECONNECT_EPOCH.load(SeqCst);
-    let id = CHECK.fetch_add(1, SeqCst).wrapping_add(1);
     let w = app.clone();
     let t_ev = crate::now_ms();
     tauri::async_runtime::spawn(async move {
-        let stale = || CHECK.load(SeqCst) != id || RECONNECT_EPOCH.load(SeqCst) != epoch
-            || cur_gen(&w) != gen || !wanted(&w);
-        if stale() { return; }
+        if cur_gen(&w) != gen || !wanted(&w) { return; }
         notify(&w, "connecting", "Проверяем связь…");       // 29.09: «Подключено» - только после прошедшей проверки
-        crate::remote_log("vpn.wake_check", json!({"reason": reason}));
+        tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3))).await.ok();
         for i in 0..2 {
-            if stale() { return; }
-            let (ok, ms, how) = tokio::time::timeout(Duration::from_secs(if i == 0 { 2 } else { 5 }), tunnel_check())
-                .await.unwrap_or((false, 0, String::new()));
-            if stale() { return; }
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
+            let (ok, ms, how) = tunnel_check().await;
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
             if ok {
                 crate::remote_log("vpn.wake_ok", json!({"reason": reason, "secs": crate::now_ms().saturating_sub(t_ev) / 1000, "ms": ms, "how": how, "try": i}));
                 notify(&w, "connected", "");
                 return;
             }
-            if i == 0 { tokio::time::sleep(Duration::from_secs(1)).await; }
+            tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3))).await.ok();
         }
-        if stale() { return; }
+        if cur_gen(&w) != gen || !wanted(&w) { return; }
         let now = crate::now_ms();
         let age = now.saturating_sub(LAST_FORCED.load(std::sync::atomic::Ordering::SeqCst));
-        if age < 10_000 {
-            tokio::time::sleep(Duration::from_millis(10_000 - age)).await;
-            if stale() { return; }
+        if age < 60_000 {
+            tokio::time::sleep(Duration::from_millis(60_000 - age)).await;
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
             let ok = tunnel_check().await.0;
-            if stale() { return; }
+            if cur_gen(&w) != gen || !wanted(&w) { return; }
             if ok { notify(&w, "connected", ""); return; }
         }
         let now = crate::now_ms();
@@ -1804,15 +1794,14 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
     let w = app.clone();
     tauri::async_runtime::spawn(async move {
         // 26.09 ночь: сон/пробуждение и смена сети - в журнал (утром проверяем, как VPN поднимается после них).
-        // Сон = часы ушли вперёд больше чем на 10 с между 5-секундными шагами; сеть = сменился шлюз по умолчанию (раз в 30 с).
+        // Сон = часы ушли вперёд больше чем на 30 с между 5-секундными шагами; сеть = сменился шлюз по умолчанию (раз в 30 с).
         let mut last_tick = crate::now_ms();
         let mut last_gw = String::new();
         let mut tick = 0u32;
         loop {
             tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5))).await.ok();
             let now = crate::now_ms();
-            if cur_gen(&w) != watch_gen || !wanted(&w) { break; }
-            if now.saturating_sub(last_tick) > 10_000 {
+            if now.saturating_sub(last_tick) > 30_000 {
                 crate::remote_log("sys.wake", json!({"gap_s": now.saturating_sub(last_tick) / 1000, "tun": crate::tun::active()}));
                 wake_recover(&w, watch_gen, "wake");          // 29.09: после сна - сразу проверка через туннель
             }

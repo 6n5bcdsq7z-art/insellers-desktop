@@ -70,16 +70,55 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
 #local-action:disabled{filter:grayscale(.65)}
 </style>
 <script>
-// 02.10 (владелец): английский язык заставки - ?l=en при запуске / insLang('en') из приложения (по выбору на странице)
+// Семь языков локальной заставки. Словарь приходит из приложения вместе с языком,
+// поэтому заставка не зависит от сети.
 (function () {
-  var EN = {"Включите Wi-Fi или мобильный интернет — приложение откроется само": "Turn on Wi-Fi or mobile internet - the app will open by itself", "Долго грузится? Отправьте отчёт об ошибке - мы оперативно исправим проблему": "Taking too long? Send an error report - we'll fix the problem quickly", "Ждём интернет": "Waiting for the internet", "Загружаем": "Loading", "Идёт подключение": "Connecting", "Ищем сервер": "Looking for a server", "Не отправилось - ещё раз": "Not sent - try again", "Нет связи - отчёт уйдёт сам, как только связь появится": "No connection - the report will be sent as soon as the connection returns", "Отправить отчёт об ошибке": "Send an error report", "Отправляем…": "Sending…", "Отчёт отправлен ✓": "Report sent ✓", "Переподключаемся": "Reconnecting", "Подключите Wi-Fi или раздачу с телефона — приложение откроется само": "Connect to Wi-Fi or a phone hotspot - the app will open by itself", "Сервер обновляется или связь прервалась. Пробуем каждые 5 секунд - ничего нажимать не нужно": "The server is updating or the connection dropped. Retrying every 5 seconds - no need to tap anything", "Сервер пока не отвечает. Пробуем ещё — ничего нажимать не нужно": "The server isn't responding yet. Retrying - no need to tap anything", "Спасибо! Уже разбираемся": "Thank you! We're already looking into it"}, on = /[?&]l=en/.test(location.search) || !!window.__INS_LANG_EN, CYR = /[А-Яа-яЁё]/;
-  function tr(n) { var t = (n.data || '').trim(); if (on && EN[t]) n.data = n.data.replace(t, EN[t]); }
-  function all() { var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null), n; while ((n = w.nextNode())) if (CYR.test(n.data)) tr(n); }
-  window.insLang = function (l) { on = l === 'en'; document.documentElement.lang = on ? 'en' : 'ru'; if (on) all(); };
+  'use strict';
+  var CODES = ['ru', 'zh', 'en', 'tg', 'uz', 'hi', 'fa'];
+  var HTML_LANG = {ru:'ru', zh:'zh-CN', en:'en', tg:'tg', uz:'uz', hi:'hi', fa:'fa-AF'};
+  var CYR = /[А-Яа-яЁё]/, ORIG = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function normalize(raw) {
+    var code = String(raw || '').toLowerCase().split(/[-_]/)[0];
+    return CODES.indexOf(code) >= 0 ? code : 'ru';
+  }
+  var lang = normalize(window.__INS_LANG || window.INS_LANG);
+  var D = {};
+  if (window.__INS_I18N && typeof window.__INS_I18N === 'object') D[lang] = window.__INS_I18N;
+  function applyDoc() {
+    document.documentElement.lang = HTML_LANG[lang] || lang;
+    document.documentElement.dir = lang === 'fa' ? 'rtl' : 'ltr';
+  }
+  function T(source) {
+    if (lang === 'ru' || !source) return source;
+    return D[lang] && Object.prototype.hasOwnProperty.call(D[lang], source) ? D[lang][source] : source;
+  }
+  function trText(node) {
+    if (!node || node.nodeType !== 3) return;
+    var raw = ORIG && ORIG.get(node);
+    if (raw == null) {
+      if (!CYR.test(node.data)) return;
+      raw = node.data;
+      if (ORIG) ORIG.set(node, raw);
+    }
+    var key = raw.trim();
+    var out = key && D[lang] && Object.prototype.hasOwnProperty.call(D[lang], key) ? raw.replace(key, D[lang][key]) : raw;
+    if (node.data !== out) node.data = out;
+  }
+  function walk(root) {
+    if (!root) return;
+    if (root.nodeType === 3) { trText(root); return; }
+    if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return;
+    var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null), n;
+    while ((n = w.nextNode())) trText(n);
+  }
+  window.T = T;
+  window.__INS_T = T;
+  window.insLang = function (code) { lang = normalize(code); applyDoc(); walk(document); };
+  applyDoc();
   document.addEventListener('DOMContentLoaded', function () {
-    if (on) { document.documentElement.lang = 'en'; all(); }
-    new MutationObserver(function (ms) { if (!on) return; ms.forEach(function (m) {
-      if (m.type === 'characterData') tr(m.target); else m.addedNodes.forEach(function (x) { if (x.nodeType === 3) tr(x); else if (x.nodeType === 1) { var w = document.createTreeWalker(x, NodeFilter.SHOW_TEXT, null), n; while ((n = w.nextNode())) tr(n); } }); }); })
+    walk(document);
+    new MutationObserver(function (ms) { ms.forEach(function (m) {
+      if (m.type === 'characterData') trText(m.target); else m.addedNodes.forEach(walk); }); })
       .observe(document.body, { childList: true, subtree: true, characterData: true });
   });
 })();
@@ -154,7 +193,7 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
   var RECON = /[?&]reconnect=/.test(location.search);
   var TI = window.__TAURI_INTERNALS__;
   var install = document.getElementById('mac-install');
-  if (window.__INS_LANG_EN) install.textContent = 'Download Mac update';
+  install.textContent = window.T('Скачать обновление для Mac');
   if (/Macintosh/.test(navigator.userAgent) && TI && TI.invoke) {
     setTimeout(function () { install.hidden = false; }, 5000);
     install.onclick = function () {
@@ -216,7 +255,7 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
   };
   function go() {
     if (done) return; done = true;
-    say('Загружаем', '');
+    say(window.T('Загружаем'), '');
     var wait = Math.max(0, 700 - (Date.now() - t0));        // заставка не мелькает на быстром интернете
     // The local document stays visible until WebKit commits the next page.
     setTimeout(function () {
@@ -237,12 +276,12 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
       deadline = setTimeout(function () { reject(new Error('timeout')); }, 23000);
     })]).finally(function () { clearTimeout(deadline); })
       .then(function () { busy = false;
-        if (diagnosing) repn.textContent = en ? 'Server responded. Opening diagnostics…' : 'Сервер ответил. Открываем диагностику…';
+        if (diagnosing) repn.textContent = window.T('Сервер ответил. Открываем диагностику…');
         go(); })
       .catch(function () { busy = false; fails++; status();
         if (diagnosing) repn.textContent = navigator.onLine === false ?
-          (en ? 'Check your connection' : 'Проверьте подключение к сети') :
-          (en ? 'Server unavailable. Retrying…' : 'Сервер не отвечает. Повторяем проверку…');
+          window.T('Проверьте подключение к сети') :
+          window.T('Сервер не отвечает. Повторяем проверку…');
         setTimeout(probe, RECON ? 5000 : (fails < 5 ? 1500 : 3000)); });
   }
 
@@ -251,21 +290,20 @@ box-shadow:inset 0 2px 3px #fff9,0 6px 0 #876224,0 8px 26px #e6ac3926;cursor:poi
     if (!action.hidden) { paint(state); return; }
     var off = navigator.onLine === false;
     document.body.classList.toggle('off', off);
-    if (off) say('Ждём интернет', 'Подключите Wi-Fi или раздачу с телефона — приложение откроется само');
-    else if (RECON) say('Переподключаемся', 'Сервер обновляется или связь прервалась. Пробуем каждые 5 секунд - ничего нажимать не нужно');
-    else if (fails >= 4) say('Ищем сервер', 'Сервер пока не отвечает. Пробуем ещё — ничего нажимать не нужно');
-    else say('Идёт подключение', '');
+    if (off) say(window.T('Ждём интернет'), window.T('Подключите Wi-Fi или раздачу с телефона — приложение откроется само'));
+    else if (RECON) say(window.T('Переподключаемся'), window.T('Сервер обновляется или связь прервалась. Пробуем каждые 5 секунд - ничего нажимать не нужно'));
+    else if (fails >= 4) say(window.T('Ищем сервер'), window.T('Сервер пока не отвечает. Пробуем ещё — ничего нажимать не нужно'));
+    else say(window.T('Идёт подключение'), '');
   }
 
   var rep = document.getElementById('rep'), repn = document.getElementById('repn');
-  var en = !!window.__INS_LANG_EN || document.documentElement.lang === 'en';
   setTimeout(function () { rep.hidden = false; }, 2500);
-  if (en) rep.textContent = 'Run diagnostics';
+  rep.textContent = window.T('Провести диагностику');
   rep.addEventListener('click', function () {
     diagnosing = true;
     rep.disabled = true;
-    rep.textContent = en ? 'Running diagnostics…' : 'Идёт диагностика…';
-    repn.textContent = en ? 'Checking network and server…' : 'Проверяем сеть и сервер…';
+    rep.textContent = window.T('Идёт диагностика…');
+    repn.textContent = window.T('Проверяем сеть и сервер…');
     if (done) {
       clearTimeout(retryNavigation);
       done = false;
