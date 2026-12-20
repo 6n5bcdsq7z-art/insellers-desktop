@@ -1157,7 +1157,20 @@ async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), St
     if CONNECT_CANCEL.load(std::sync::atomic::Ordering::SeqCst) != _request.cancelled_at { return Err("CANCELLED".into()); }
     vpn::notify(&app, "connecting", "");
     telemetry::attempt("");
-    match if user_requested { vpn::start_user(app.clone()).await } else { vpn::start(app.clone()).await } {
+    // A cancelled background restore may still own StartGuard. Keep the manual click.
+    let mut waits = 0;
+    let result = loop {
+        if CONNECT_CANCEL.load(std::sync::atomic::Ordering::SeqCst) != _request.cancelled_at { return Err("CANCELLED".into()); }
+        let result = if user_requested { vpn::start_user(app.clone()).await } else { vpn::start(app.clone()).await };
+        if !user_requested || result.as_ref().err().map(String::as_str) != Some("BUSY") || waits >= 10 { break result; }
+        if waits == 0 {
+            remote_log("vpn.manual_wait", serde_json::json!({}));
+            vpn::notify(&app, "connecting", "Завершаем предыдущее подключение…");
+        }
+        waits += 1;
+        tokio_sleep(1).await;
+    };
+    match result {
         Ok(()) => { remote_log("vpn.connected", serde_json::json!({})); telemetry::result("connected", "", ""); vpn::notify(&app, "connected", &vpn::take_connect_msg()); Ok(()) }
         Err(e) if e == "BUSY" => {
             if let Some(w) = app.get_webview_window("main") { let _ = w.eval(&vpn::replay_status_script()); }

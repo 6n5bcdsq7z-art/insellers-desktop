@@ -47,6 +47,11 @@ mod retry {
    let a=fixture("cancel_during_start");reconnect_retry(&a,0,"health");assert!(a.events.lock().unwrap().is_empty());
  }
  #[test] fn no_recovery_when_already_stopped(){let a=fixture("");a.wanted.store(false,Ordering::SeqCst);reconnect_retry(&a,0,"health");assert_eq!(a.calls.load(Ordering::SeqCst),0);}
+ #[test] fn wake_retries_transient_busy(){
+   let a=fixture("busy"); reconnect_retry(&a,0,"wake");
+   assert_eq!(a.calls.load(Ordering::SeqCst),2);
+   assert_eq!(a.events.lock().unwrap().last().unwrap(),"connected");
+ }
  #[test] fn busy_or_cancelled_start_not_retried(){for mode in ["busy","cancelled"]{let a=fixture(mode);reconnect_retry(&a,0,"health");assert_eq!(a.calls.load(Ordering::SeqCst),1);assert!(a.events.lock().unwrap().is_empty());}}
  #[test] fn lost_tun_recovers_after_late_network(){
    let a=fixture("wake_delay");reconnect_retry(&a,0,"tun_lost");
@@ -62,6 +67,7 @@ mod request {
  struct Window;
  impl AppHandle {fn get_webview_window(&self,_:&str)->Option<Window>{Some(Window)}}
  impl Window {fn eval(&self,_:&str)->Result<(),()>{REPLAYS.fetch_add(1,Ordering::SeqCst);Ok(())}}
+ static BUSY_ONCE:AtomicBool=AtomicBool::new(false);
  static REPLAYS:AtomicUsize=AtomicUsize::new(0);
  static STARTS:AtomicUsize=AtomicUsize::new(0);
  static STOPPED:AtomicUsize=AtomicUsize::new(0);
@@ -87,9 +93,24 @@ mod request {
     Poll::Ready(if STOPPED.load(Ordering::SeqCst)!=self.stopped{Err("CANCELLED".into())}else{Ok(())})
   }}
   pub async fn start(_:AppHandle)->Result<(),String>{let first=STARTS.fetch_add(1,Ordering::SeqCst)==0;Start{first,stopped:STOPPED.load(Ordering::SeqCst)}.await}
-  pub async fn start_user(a:AppHandle)->Result<(),String>{start(a).await}
+  pub async fn start_user(a:AppHandle)->Result<(),String>{
+    if BUSY_ONCE.swap(false,Ordering::SeqCst){return Err("BUSY".into());}
+    start(a).await
+  }
  }
  // ACTUAL_REQUEST
+ #[test] fn manual_click_survives_busy_restore(){
+   reset(); BUSY_ONCE.store(true,Ordering::SeqCst); RELEASE.store(true,Ordering::SeqCst);
+   let mut next=std::pin::pin!(vpn_connect_mode(AppHandle,true));
+   assert!(poll(next.as_mut()).is_pending());
+   assert_eq!(ready(next),Ok(()));assert_eq!(STARTS.load(Ordering::SeqCst),1);
+ }
+ #[test] fn stop_during_busy_restore_cancels_manual_retry(){
+   reset(); BUSY_ONCE.store(true,Ordering::SeqCst);
+   let mut next=std::pin::pin!(vpn_connect_mode(AppHandle,true));
+   assert!(poll(next.as_mut()).is_pending()); vpn_disconnect(AppHandle);
+   assert_eq!(ready(next),Err("CANCELLED".into()));assert_eq!(STARTS.load(Ordering::SeqCst),0);
+ }
  fn reset(){CONNECT_REQUEST.store(false,Ordering::SeqCst);STARTS.store(0,Ordering::SeqCst);STOPPED.store(0,Ordering::SeqCst);RELEASE.store(false,Ordering::SeqCst);REPLAYS.store(0,Ordering::SeqCst);EVENTS.lock().unwrap().clear();}
  #[test] fn duplicate_click_replays_state_without_duplicate_start(){
    reset();let mut first=std::pin::pin!(vpn_connect_mode(AppHandle,true));assert!(poll(first.as_mut()).is_pending());
