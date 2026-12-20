@@ -5,3 +5,4 @@ market/apps/**/build/
 market/apps/android/local.properties
 *.jks
 *.keystore
+/desktop/target/

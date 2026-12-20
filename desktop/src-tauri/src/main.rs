@@ -519,7 +519,9 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     format!(r#"
 (function () {{
   // URL origin alone also matches an opaque sandboxed child with our wrapper URL.
-  if (window.top !== window.self || location.origin !== "https://{HOST}") return;
+  const localHome = location.pathname === "/home.html" &&
+    (location.href.startsWith("tauri://localhost/") || location.href.startsWith("http://tauri.localhost/"));
+  if (window.top !== window.self || (!localHome && location.origin !== "https://{HOST}")) return;
   window.__INS_PREFS = {prefs_js};
   window.__INS_GUEST_UNTIL = {guest};
   // Канал страница → приложение: переход на /__native/<команда>. Приложение перехватывает его
@@ -534,7 +536,7 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     setTimeout(flushCommand, 85);
   }}
   var inv = function (cmd, args) {{
-    commands.push("/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})));
+    commands.push("https://{HOST}/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})));
     if (!sending) flushCommand();
   }};
   window.addEventListener("ins:vpn", function (event) {{
@@ -707,7 +709,10 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
     // Окно открывается с локальной заставки (dist/index.html): «Идёт подключение» с анимацией.
     // Она ждёт, пока сервер станет доступен, и сама уходит на страницу приложения. Раньше окно
     // сразу грузило сайт — после перезагрузки без интернета оставался белый экран навсегда.
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+    let start = if app.asset_resolver().get("home.html".into()).is_some() {
+        "home.html?app=desktop"
+    } else { "index.html" };
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(start.into()));
     // 27.09 (владелец, п.15 - реклама на ПК): WKWebView на Mac шлёт UA без «Version/… Safari/…» - рекламные сети считают
     // такой браузер ненастоящим и не отдают показ (28 «nofill» из 28). Ставим UA обычного Safari той же платформы.
     #[cfg(target_os = "macos")]
@@ -748,7 +753,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
                 if p.event() == tauri::webview::PageLoadEvent::Started { arm_page_fallback(w.app_handle()); }
                 else { PAGE_DONE_AT.store(now_ms(), std::sync::atomic::Ordering::Relaxed); }
             }
-            if p.event() == tauri::webview::PageLoadEvent::Finished && p.url().host_str() == Some(HOST) {
+            if p.event() == tauri::webview::PageLoadEvent::Finished && (p.url().host_str() == Some(HOST) || local_home_url(p.url())) {
                 let _ = w.eval(&vpn::replay_status_script());
             }
         })
@@ -1103,6 +1108,29 @@ fn swap_token(app: &AppHandle, token: &str) {
     }
 }
 
+fn local_home_url(url: &tauri::Url) -> bool {
+    url.path() == "/home.html" && matches!((url.scheme(),url.host_str()),
+        ("tauri",Some("localhost")) | ("http",Some("tauri.localhost")))
+}
+
+#[tauri::command]
+async fn home_account(window: tauri::WebviewWindow) -> Result<(u16,String),String> {
+    if window.label() != "main" || !window.url().is_ok_and(|url| local_home_url(&url)) {
+        return Err("denied".into());
+    }
+    let token = load_token();
+    if token.is_empty() { return Ok((401,String::new())); }
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4)).build().map_err(|_| "client")?;
+    let response = client.get(format!("{BASE}/api/me")).header("X-App-Token",token.clone())
+        .send().await.map_err(|_| "offline")?;
+    let status = response.status().as_u16();
+    if status != 200 { return Ok((status,String::new())); }
+    let body = response.text().await.map_err(|_| "read")?;
+    if load_token() != token { return Err("account changed".into()); }
+    Ok((status,body))
+}
+
 #[tauri::command]
 fn home_state() -> String { vpn::home_state() }
 
@@ -1357,7 +1385,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(vpn::VpnState::default())
         .invoke_handler(tauri::generate_handler![login, logout, set_token, open_external, check_update, vpn_connect, vpn_disconnect,
-                                                 page_alive, page_failed, page_crashed, server_ok, splash_report, home_state])
+                                                 page_alive, page_failed, page_crashed, server_ok, splash_report, home_state, home_account])
         .on_window_event(|window, event| {
             // закрытие окна — сворачиваем в трей, VPN продолжает работать; выход — через меню значка
             if let tauri::WindowEvent::CloseRequested { api, .. } = event { let _ = window.hide(); api.prevent_close(); }
