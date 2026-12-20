@@ -3,8 +3,6 @@ fn main() {
  let src=PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../src-tauri/src/probe.rs");
  println!("cargo:rerun-if-changed={}",src.display());
  let s=fs::read_to_string(src).unwrap();let out=PathBuf::from(env::var("OUT_DIR").unwrap());
- let routes=&s[s.find("fn probe_route_address(").unwrap()..s.find("async fn probe_route_url(").unwrap()];
- fs::write(out.join("routes.rs"), routes).unwrap();
  let a=s.find("async fn site_checks(").unwrap();let b=a+s[a..].find("\nfn engine_fail(").unwrap();
  fs::write(out.join("helper.rs"),format!("use std::time::{{Instant,Duration}};\n{}",&s[a..b])).unwrap();
  let a=s.find("pub async fn run_variants").unwrap();let a=a+s[a..].find("    let measure = |v: Option<Value>|").unwrap();let b=a+s[a..].find("    let _ = child.kill();").unwrap();

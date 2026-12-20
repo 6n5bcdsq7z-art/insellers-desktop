@@ -29,6 +29,20 @@ pub const BASE: &str = "https://vpn.insellers.su";
 /// 29.09: запасной адрес бэкенда - через NL-2 (nginx n2.insellers.su /api/app/ -> Hetzner по WG)
 pub const BASE_ALT: &str = "https://n2.insellers.su";
 const HOST: &str = "vpn.insellers.su";
+fn normalize_lang(raw: &str) -> &'static str {
+    let value = raw.trim().to_ascii_lowercase();
+    let code = value.split(['-', '_']).next().unwrap_or("");
+    match code {
+        "ru" | "uk" | "be" | "kk" | "mo" => "ru",
+        "zh" => "zh",
+        "en" => "en",
+        "tg" => "tg",
+        "uz" => "uz",
+        "hi" => "hi",
+        "fa" | "prs" | "af" => "fa",
+        _ => "ru",
+    }
+}
 
 fn keyring_entry() -> Option<keyring::Entry> {
     keyring::Entry::new("su.insellers.vpn", "session").ok()
@@ -120,17 +134,49 @@ pub fn guest_until() -> u64 { guest_load().map(|(_, u)| u).unwrap_or(0) }
 
 /// Настройки поведения на этом компьютере (prefs.json рядом с данными приложения).
 pub fn prefs() -> serde_json::Value {
-    let mut v = serde_json::json!({"autoopen": false, "reconnect": true, "killswitch": false, "theme_light": false, "lang_en": false});
+    let mut v = serde_json::json!({
+        "autoopen": false,
+        "reconnect": true,
+        "killswitch": false,
+        "theme_light": false,
+        "lang": "ru"
+    });
+    let mut saved_lang = false;
+    let mut legacy_en = None;
     if let Some(p) = data_path("prefs.json") {
         if let Ok(t) = std::fs::read_to_string(p) {
             if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(&t) {
-                for (k, x) in m { if k == "autoconnect" || k == "startup_opt_in_v2" { continue; } if x.is_boolean() { v[k] = x; } }
+                for (k, x) in m {
+                    if k == "autoconnect" || k == "startup_opt_in_v2" { continue; }
+                    if k == "lang" {
+                        if let Some(value) = x.as_str() {
+                            v["lang"] = serde_json::Value::String(normalize_lang(value).to_string());
+                            saved_lang = true;
+                        }
+                    } else if k == "lang_en" {
+                        legacy_en = x.as_bool();
+                    } else if x.is_boolean() {
+                        v[k] = x;
+                    }
+                }
             }
         }
+    }
+    if !saved_lang && legacy_en == Some(true) {
+        v["lang"] = serde_json::Value::String("en".to_string());
     }
     v
 }
 pub fn pref(k: &str) -> bool { prefs()[k].as_bool().unwrap_or(false) }
+pub fn pref_lang() -> String {
+    normalize_lang(
+        prefs()
+            .get("lang")
+            .and_then(|value| value.as_str())
+            .unwrap_or("ru"),
+    )
+    .to_string()
+}
 fn set_pref(app: &AppHandle, k: &str, val: bool) {
     if !["autoopen", "reconnect", "killswitch"].contains(&k) { return; }
     let mut v = prefs(); v[k] = serde_json::Value::Bool(val);
@@ -491,15 +537,21 @@ fn start_watchdog(h: AppHandle) {
 /// 27.09 (tasks/0000c): срок доступа (мс) со страницы - трей показывает остаток, а не только скорость. 0 - неизвестно.
 static ACCESS_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn access_left_text() -> String {
+fn access_left_text(lang: &str) -> String {
     let until = ACCESS_UNTIL.load(std::sync::atomic::Ordering::Relaxed);
     if until == 0 { return String::new(); }
     let now = now_ms();
-    if until <= now { return "только Telegram".to_string(); }
+    if until <= now { return tr(lang, "только Telegram"); }
     let left = (until - now) / 1000;
-    if left >= 86_400 { format!("осталось {} дн.", left / 86_400) }
-    else if left >= 3_600 { format!("осталось {} ч {} мин", left / 3_600, left % 3_600 / 60) }
-    else { format!("осталось {} мин", (left / 60).max(1)) }
+    if left >= 86_400 {
+        tr(lang, "осталось {n} дн.").replace("{n}", &(left / 86_400).to_string())
+    } else if left >= 3_600 {
+        tr(lang, "осталось {h} ч {m} мин")
+            .replace("{h}", &(left / 3_600).to_string())
+            .replace("{m}", &(left % 3_600 / 60).to_string())
+    } else {
+        tr(lang, "осталось {m} мин").replace("{m}", &(left / 60).max(1).to_string())
+    }
 }
 
 /// Мост для страницы: те же методы, что у Android (window.InsellersNative).
@@ -512,6 +564,8 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     let has_tuic = naive::available_protocol("tuic");
     let has_anytls = naive::available_protocol("anytls");
     let has_mieru = naive::available_protocol("mieru");
+    let desktop_lang = pref_lang();
+    let desktop_lang_js = serde_json::to_string(&desktop_lang).unwrap_or_else(|_| "\"ru\"".into());
     let hw = serde_json::to_string(&format!("ins-{}", install_id())).unwrap_or_default();
     let model = serde_json::to_string(&host_model()).unwrap_or_default();
     let guest = guest_until();
@@ -579,7 +633,8 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     connect: function () {{ var manual = Date.now() < manualConnectUntil; manualConnectUntil = 0; inv("vpn_connect", {{ user_requested: manual }}); }},
     disconnect: function () {{ inv("vpn_disconnect"); }},
     setTheme: function (t) {{ inv("set_theme", {{ theme: String(t) }}); }},
-    setLang: function (l) {{ inv("set_lang", {{ lang: String(l) }}); }},
+    getLang: function () {{ return window.__INS_LANG || {desktop_lang_js}; }},
+    setLang: function (l) {{ window.__INS_LANG = String(l || "ru"); inv("set_lang", {{ lang: window.__INS_LANG }}); }},
     hasVpn: function () {{ return true; }},
     hasAwg: function () {{ return true; }},
     hasNaive: function () {{ return {has_naive}; }},
@@ -704,6 +759,16 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
     let version = app.package_info().version.to_string();
     let handle = app.clone();
     let handle_nw = app.clone();
+    let desktop_lang = pref_lang();
+    let lang_json = serde_json::to_string(&desktop_lang).unwrap_or_else(|_| "\"ru\"".into());
+    let html_lang = match desktop_lang.as_str() { "zh" => "zh-CN", "fa" => "fa-AF", value => value };
+    let html_lang_json = serde_json::to_string(html_lang).unwrap_or_else(|_| "\"ru\"".into());
+    let direction = if desktop_lang == "fa" { "rtl" } else { "ltr" };
+    let locale_json = desktop_catalog(&desktop_lang).to_string();
+    let language_init = format!(
+        "window.__INS_LANG={lang_json};window.INS_LANG={lang_json};window.__INS_LANG_EN={};window.__INS_I18N={locale_json};if(document.documentElement){{document.documentElement.lang={html_lang_json};document.documentElement.dir='{direction}';}}",
+        desktop_lang == "en"
+    );
     // Окно открывается с локальной заставки (dist/index.html): «Идёт подключение» с анимацией.
     // Она ждёт, пока сервер станет доступен, и сама уходит на страницу приложения. Раньше окно
     // сразу грузило сайт — после перезагрузки без интернета оставался белый экран навсегда.
@@ -723,8 +788,8 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
         .background_color(theme_bg(pref("theme_light")))
         // 02.10: заставка (локальная страница) - в теме, которую человек выбрал на странице
         .initialization_script(if pref("theme_light") { "if(location.host!==\"vpn.insellers.su\")document.documentElement.setAttribute(\"data-theme\",\"light\");" } else { "" })
-        // 02.10: язык заставки - как выбран на странице
-        .initialization_script(if pref("lang_en") { "window.__INS_LANG_EN=1;" } else { "" })
+        // Язык заставки и трея: один из семи кодов общего словаря.
+        .initialization_script(&language_init)
         .inner_size(430.0, 880.0)
         .min_inner_size(380.0, 700.0)
         .resizable(true)
@@ -837,44 +902,71 @@ fn start_pulse(h: AppHandle) {
     });
 }
 
-struct TrayItems { status: tauri::menu::MenuItem<tauri::Wry>, toggle: tauri::menu::MenuItem<tauri::Wry>,
-                   open: tauri::menu::MenuItem<tauri::Wry>, quit: tauri::menu::MenuItem<tauri::Wry> }
+struct TrayItems {
+    status: tauri::menu::MenuItem<tauri::Wry>,
+    toggle: tauri::menu::MenuItem<tauri::Wry>,
+    open: tauri::menu::MenuItem<tauri::Wry>,
+    journal: tauri::menu::MenuItem<tauri::Wry>,
+    quit: tauri::menu::MenuItem<tauri::Wry>,
+}
 
 fn vpn_running(app: &AppHandle) -> bool {
     app.try_state::<vpn::VpnState>().map(|s| s.child.lock().unwrap().is_some()).unwrap_or(false)
 }
 
-/// 02.10 (владелец): меню в трее, подсказка и строка меню - на языке страницы (prefs lang_en, мост setLang).
-/// Тексты в коде русские; здесь - английские (смысл как в общем словаре i18n/en.json).
-fn l10n(en: bool, s: &str) -> String {
-    if !en { return s.to_string(); }
-    let mut t = s.to_string();
-    for (ru, e) in [("⬆ Вышло обновление!", "⬆ An update is out!"), ("INSELLERS VPN - не подключено", "INSELLERS VPN - not connected"),
-                    ("INSELLERS VPN - защищено", "INSELLERS VPN - protected"), ("Открыть INSELLERS VPN", "Open INSELLERS VPN"),
-                    ("Не подключено", "Not connected"), ("Подключено", "Connected"), ("Отключить", "Disconnect"), ("Включить", "Turn on"),
-                    ("Выйти", "Quit"), ("осталось ", "left: "), (" дн.", " d"), (" ч ", " h "), (" мин", " min"),
-                    ("МБ/с", "MB/s"), ("КБ/с", "KB/s"), ("Б/с", "B/s"), ("МБ", "MB"), ("КБ", "KB"), (" Б", " B")] {
-        t = t.replace(ru, e);
-    }
-    t
+static DICT_ZH: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+static DICT_EN: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+static DICT_TG: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+static DICT_UZ: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+static DICT_HI: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+static DICT_FA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+static EMPTY_DICT: serde_json::Value = serde_json::Value::Null;
+
+/// Общий словарь из того же набора файлов, что раздаёт сайт и читает Android.
+fn desktop_catalog(lang: &str) -> &'static serde_json::Value {
+    let (slot, raw) = match normalize_lang(lang) {
+        "zh" => (&DICT_ZH, include_str!("../i18n/zh.json")),
+        "en" => (&DICT_EN, include_str!("../i18n/en.json")),
+        "tg" => (&DICT_TG, include_str!("../i18n/tg.json")),
+        "uz" => (&DICT_UZ, include_str!("../i18n/uz.json")),
+        "hi" => (&DICT_HI, include_str!("../i18n/hi.json")),
+        "fa" => (&DICT_FA, include_str!("../i18n/fa.json")),
+        _ => return &EMPTY_DICT,
+    };
+    slot.get_or_init(|| serde_json::from_str(raw).unwrap_or_default())
 }
 
-fn fmt_rate(bps: f64) -> String {
-    if bps >= 1_000_000.0 { format!("{:.1} МБ/с", bps / 1_000_000.0) }
-    else if bps >= 1_000.0 { format!("{:.0} КБ/с", bps / 1_000.0) }
-    else { format!("{:.0} Б/с", bps) }
+fn tr(lang: &str, source: &str) -> String {
+    if normalize_lang(lang) == "ru" {
+        return source.to_string();
+    }
+    desktop_catalog(lang)
+        .get(source)
+        .and_then(|value| value.as_str())
+        .unwrap_or(source)
+        .to_string()
+}
+
+fn fmt_rate(lang: &str, bps: f64) -> String {
+    if bps >= 1_000_000.0 {
+        format!("{:.1} {}", bps / 1_000_000.0, tr(lang, "МБ/с"))
+    } else if bps >= 1_000.0 {
+        format!("{:.0} {}", bps / 1_000.0, tr(lang, "КБ/с"))
+    } else {
+        format!("{:.0} {}", bps, tr(lang, "Б/с"))
+    }
 }
 
 /// Значок в трее / строке меню: статус, скорость, подключить/отключить, выход.
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let en0 = pref("lang_en");
-    let status = MenuItem::with_id(app, "status", l10n(en0, "Не подключено"), false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", l10n(en0, "Открыть INSELLERS VPN"), true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", l10n(en0, "Включить"), true, None::<&str>)?;
-    let journal = MenuItem::with_id(app, "journal", if en0 { "Connection log" } else { "Журнал подключений" }, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", l10n(en0, "Выйти"), true, None::<&str>)?;
+    let lang0 = pref_lang();
+    let status = MenuItem::with_id(app, "status", tr(&lang0, "Не подключено"), false, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", tr(&lang0, "Открыть INSELLERS VPN"), true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", tr(&lang0, "Включить"), true, None::<&str>)?;
+    let journal = MenuItem::with_id(app, "journal", tr(&lang0, "Журнал подключений"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr(&lang0, "Выйти"), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&status, &PredefinedMenuItem::separator(app)?, &open, &toggle, &journal, &PredefinedMenuItem::separator(app)?, &quit])?;
     let mut tb = TrayIconBuilder::with_id("main")
         .tooltip("INSELLERS VPN")
@@ -908,7 +1000,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let icon = tauri::image::Image::from_bytes(include_bytes!("../tray.png"))?;
     tb = tb.icon(icon).icon_as_template(cfg!(target_os = "macos"));
     let tray = tb.build(app)?;
-    app.manage(TrayItems { status: status.clone(), toggle: toggle.clone(), open: open.clone(), quit: quit.clone() });
+    app.manage(TrayItems {
+        status: status.clone(),
+        toggle: toggle.clone(),
+        open: open.clone(),
+        journal: journal.clone(),
+        quit: quit.clone(),
+    });
 
     // раз в 2 с — статус и скорость сети
     let h = app.handle().clone();
@@ -943,24 +1041,50 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             let on = vpn_running(&h);
             if on { session_bytes = session_bytes.saturating_add(rx + tx); telemetry::tick(rx, tx); } else { session_bytes = 0; }
             if let Some(w) = h.get_webview_window("main") { let _ = w.eval(&format!("window.__INS_BYTES={session_bytes}")); }
-            let (down, up) = (fmt_rate(rx as f64 / 2.0), fmt_rate(tx as f64 / 2.0));
-            let en = pref("lang_en");
+            let lang = pref_lang();
+            let (down, up) = (fmt_rate(&lang, rx as f64 / 2.0), fmt_rate(&lang, tx as f64 / 2.0));
             if let Some(items) = h.try_state::<TrayItems>() {
-                let al = access_left_text();
-                let st = if on { if al.is_empty() { format!("Подключено · ↓ {down}  ↑ {up}") } else { format!("Подключено · {al} · ↓ {down}  ↑ {up}") } }
-                         else { "Не подключено".to_string() };
-                let _ = items.status.set_text(l10n(en, &if upd_ready { format!("⬆ Вышло обновление! · {st}") } else { st }));
-                let _ = items.toggle.set_text(l10n(en, if on { "Отключить" } else { "Включить" }));
-                let _ = items.open.set_text(l10n(en, "Открыть INSELLERS VPN"));
-                let _ = items.quit.set_text(l10n(en, "Выйти"));
+                let al = access_left_text(&lang);
+                let connected = tr(&lang, "Подключено");
+                let st = if on {
+                    if al.is_empty() { format!("{connected} · ↓ {down}  ↑ {up}") }
+                    else { format!("{connected} · {al} · ↓ {down}  ↑ {up}") }
+                } else {
+                    tr(&lang, "Не подключено")
+                };
+                let status_text = if upd_ready {
+                    format!("{} · {st}", tr(&lang, "⬆ Вышло обновление!"))
+                } else {
+                    st
+                };
+                let _ = items.status.set_text(status_text);
+                let _ = items.toggle.set_text(tr(&lang, if on { "Отключить" } else { "Включить" }));
+                let _ = items.open.set_text(tr(&lang, "Открыть INSELLERS VPN"));
+                let _ = items.journal.set_text(tr(&lang, "Журнал подключений"));
+                let _ = items.quit.set_text(tr(&lang, "Выйти"));
             }
-            let al = access_left_text();
-            let _ = tray.set_tooltip(Some(l10n(en, &if on { format!("INSELLERS VPN - защищено{}\n↓ {down}   ↑ {up}", if al.is_empty() { String::new() } else { format!(" · {al}") }) }
-                                         else { "INSELLERS VPN - не подключено".to_string() })));
+            let al = access_left_text(&lang);
+            let tooltip = if on {
+                let suffix = if al.is_empty() { String::new() } else { format!(" · {al}") };
+                format!(
+                    "{}{suffix}\n↓ {down}   ↑ {up}",
+                    tr(&lang, "INSELLERS VPN - защищено")
+                )
+            } else {
+                tr(&lang, "INSELLERS VPN - не подключено")
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
             #[cfg(target_os = "macos")]
             {
                 // 28.09 (владелец): в строке меню без «/с» - короче, значок не уходит за вырез экрана
-                let t = if on { l10n(en, &format!("↓{} ↑{}", down.trim_end_matches("/с"), up.trim_end_matches("/с"))) } else { String::new() };
+                let t = if on {
+                    let suffix = tr(&lang, "/с");
+                    let down_short = down.strip_suffix(&suffix).unwrap_or(&down);
+                    let up_short = up.strip_suffix(&suffix).unwrap_or(&up);
+                    format!("↓{down_short} ↑{up_short}")
+                } else {
+                    String::new()
+                };
                 let t = if upd_ready { format!("⬆ {t}").trim().to_string() } else { t };
                 let _ = tray.set_title(if t.is_empty() { None } else { Some(t) });
             }
@@ -994,8 +1118,10 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
         // 02.10 (владелец): тема страницы - фон окна и заставка под неё (запоминается в prefs.json)
         // 02.10 (владелец): язык страницы - заставка на нём при следующем запуске (prefs.json)
         "set_lang" => {
-            let en = arg["lang"].as_str() == Some("en");
-            let mut v = prefs(); v["lang_en"] = serde_json::Value::Bool(en);
+            let lang = normalize_lang(arg["lang"].as_str().unwrap_or("ru"));
+            let mut v = prefs();
+            v["lang"] = serde_json::Value::String(lang.to_string());
+            if let Some(map) = v.as_object_mut() { map.remove("lang_en"); }
             if let Some(p) = data_path("prefs.json") { write_private(&p, &v.to_string()); }
         }
         "set_theme" => {
@@ -1157,20 +1283,7 @@ async fn vpn_connect_mode(app: AppHandle, user_requested: bool) -> Result<(), St
     if CONNECT_CANCEL.load(std::sync::atomic::Ordering::SeqCst) != _request.cancelled_at { return Err("CANCELLED".into()); }
     vpn::notify(&app, "connecting", "");
     telemetry::attempt("");
-    // A cancelled background restore may still own StartGuard. Keep the manual click.
-    let mut waits = 0;
-    let result = loop {
-        if CONNECT_CANCEL.load(std::sync::atomic::Ordering::SeqCst) != _request.cancelled_at { return Err("CANCELLED".into()); }
-        let result = if user_requested { vpn::start_user(app.clone()).await } else { vpn::start(app.clone()).await };
-        if !user_requested || result.as_ref().err().map(String::as_str) != Some("BUSY") || waits >= 10 { break result; }
-        if waits == 0 {
-            remote_log("vpn.manual_wait", serde_json::json!({}));
-            vpn::notify(&app, "connecting", "Завершаем предыдущее подключение…");
-        }
-        waits += 1;
-        tokio_sleep(1).await;
-    };
-    match result {
+    match if user_requested { vpn::start_user(app.clone()).await } else { vpn::start(app.clone()).await } {
         Ok(()) => { remote_log("vpn.connected", serde_json::json!({})); telemetry::result("connected", "", ""); vpn::notify(&app, "connected", &vpn::take_connect_msg()); Ok(()) }
         Err(e) if e == "BUSY" => {
             if let Some(w) = app.get_webview_window("main") { let _ = w.eval(&vpn::replay_status_script()); }

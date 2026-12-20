@@ -803,70 +803,6 @@ fn probe_stage(app: &tauri::AppHandle, stage: &str) {
     }
 }
 
-fn probe_route_address(value: &Value) -> Result<String, &'static str> {
-    let Some(address) = value["sub"].as_str().filter(|s| !s.trim().is_empty()) else {
-        return Err("routes_pending");
-    };
-    let address = address.split('?').next().unwrap_or("");
-    for origin in [crate::BASE, crate::BASE_ALT] {
-        let prefix = format!("{origin}/vpn/");
-        if let Some(id) = address.strip_prefix(prefix.as_str()) {
-            if (1..=128).contains(&id.len()) &&
-                id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-                return Ok(address.to_owned());
-            }
-        }
-    }
-    Err("route_format")
-}
-
-fn route_rejection(code: u16) -> Option<&'static str> {
-    match code {
-        401 => Some("session_expired"),
-        403 => Some("device_denied"),
-        429 => Some("rate_limited"),
-        408 | 504 => Some("route_timeout"),
-        _ => None,
-    }
-}
-
-async fn probe_route_url(client: &reqwest::Client, token: &str, device: &str) -> Result<String, &'static str> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut malformed = None;
-    let mut failure = "route_network";
-    // The dedicated endpoint is independent of subscription time.
-    for path in ["probe-routes", "sub"] {
-        for origin in [crate::BASE, crate::BASE_ALT] {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() { return Err(malformed.unwrap_or(failure)); }
-            let response = client.get(format!("{origin}/api/app/{path}"))
-                .header("X-App-Token", token).header("X-Hwid", device)
-                .timeout(remaining.min(Duration::from_millis(2400))).send().await;
-            let response = match response {
-                Ok(r) => r,
-                Err(e) => { if e.is_timeout() { failure = "route_timeout"; } continue; }
-            };
-            match route_rejection(response.status().as_u16()) {
-                Some("route_timeout") => { failure = "route_timeout"; continue; }
-                Some(reason) => return Err(reason),
-                None => {}
-            }
-            match response.status().as_u16() {
-                200..=299 => match response.json::<Value>().await {
-                    Ok(value) => match probe_route_address(&value) {
-                        Ok(address) => return Ok(address),
-                        Err(reason) => malformed = Some(reason),
-                    },
-                    Err(_) => malformed = Some("route_payload"),
-                },
-                404 | 500..=599 => continue,
-                _ => return Err("route_network"),
-            }
-        }
-    }
-    Err(malformed.unwrap_or(failure))
-}
-
 pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: String, manual: bool) -> Result<(), &'static str> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_shell::ShellExt;
@@ -885,22 +821,16 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     if !manual && (low_power() || battery_low()) { skip("power"); return Err("power"); }
     if !manual && user_busy().await { skip("user_busy"); return Err("user_busy"); }
     let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
-    let device = format!("ins-{}", crate::install_id());
-    if manual { probe_stage(app, "routes"); }
-    let base = match probe_route_url(&direct, &token, &device).await {
-        Ok(address) => address,
-        Err(reason) => { skip(reason); return Err(reason); }
-    };
+    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
+    let base = sub.split('?').next().unwrap_or("").to_string();
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
     let mode = if manual { "&manual=1&fast=1" } else { "" };
     if manual { probe_stage(app, "plan"); }
     let mut plan: Value = match direct.get(format!("{base}?format=probe&port={port}&net=wifi&engines=1{mode}"))
         .header("X-Hwid", format!("ins-{}", crate::install_id())).send().await {
-        Ok(r) if r.status().is_success() => r.json().await.map_err(|_| "plan_payload")?,
-        Ok(r) => return Err(route_rejection(r.status().as_u16()).unwrap_or("no_plan")),
-        Err(e) => return Err(if e.is_timeout() { "plan_timeout" } else { "no_plan" }),
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
+        _ => { skip("no_plan"); return Err("no_plan"); }
     };
     let vs = plan["variants"].as_array().cloned().unwrap_or_default();
     if vs.is_empty() { skip("empty_plan"); return Err("empty_plan"); }
