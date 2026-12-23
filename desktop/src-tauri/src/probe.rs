@@ -820,9 +820,9 @@ pub async fn run_variants(app: &tauri::AppHandle, dir: &std::path::Path, token: 
     if token.is_empty() { skip("no_token"); return Err("no_token"); }
     if !manual && (low_power() || battery_low()) { skip("power"); return Err("power"); }
     if !manual && user_busy().await { skip("user_busy"); return Err("user_busy"); }
-    let direct = match reqwest::Client::builder().no_proxy().user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
+    let direct = match reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).user_agent(format!("InsellersVPN/desktop-{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(_) => return Err("client") };
-    let sub = match crate::vpn::sub_url(&direct, &token).await { Ok(s) => s, Err(_) => { skip("no_sub"); return Err("no_sub"); } };
+    let sub = match crate::vpn::metadata(&direct, &token).await { Ok(s) => s, Err(reason) => { skip(reason); return Err(reason); } };
     let base = sub.split('?').next().unwrap_or("").to_string();
     let port: u16 = 20000 + (crate::now_ms() % 20000) as u16;
     let mode = if manual { "&manual=1&fast=1" } else { "" };

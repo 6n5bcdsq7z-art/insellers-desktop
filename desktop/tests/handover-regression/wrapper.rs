@@ -24,7 +24,7 @@ fn wanted(_: &AppHandle)->bool{true}
 fn cur_gen(_: &AppHandle)->u32{GENERATION.load(Ordering::SeqCst) as u32}
 fn notify(_: &AppHandle,_: &str,_: &str){}
 async fn tokio_sleep(_:u64){}
-async fn start_once(_:AppHandle, handover:Option<vpn_handover::Stopped>,_:u32)->Result<(),String>{
+async fn start_once(_:AppHandle, handover:Option<vpn_handover::Stopped>,_:u32,_:bool)->Result<(),String>{
  let mode=MODE.load(Ordering::SeqCst);
  if mode==3{return Err("BOOTSTRAP:fixture".into());}
  GENERATION.fetch_add(1,Ordering::SeqCst); // production start_once performs own cleanup

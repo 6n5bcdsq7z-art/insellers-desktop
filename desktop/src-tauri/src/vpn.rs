@@ -482,31 +482,60 @@ fn save_profile(last: &std::path::Path, bytes: &[u8], account: &str, url: &str, 
 
 /// Ссылка на подписку человека по токену входа.
 pub(crate) async fn sub_url(client: &reqwest::Client, token: &str) -> Result<String, String> {
-    // Two independent origins and a final retry, bounded by one metadata budget.
+    metadata(client, token).await.map_err(|reason| match reason {
+        "route_network" | "route_timeout" => "Нет связи с сервером".to_string(),
+        "route_payload" => "Сервер ответил неверно".to_string(),
+        "session_expired" => "Войдите через Telegram".to_string(),
+        "routes_pending" => "Нет активной подписки".to_string(),
+        _ => "Не удалось получить выбранный протокол. Повторите подключение".to_string(),
+    })
+}
+
+pub(crate) async fn metadata(client: &reqwest::Client, token: &str) -> Result<String, &'static str> {
+    metadata_from(client, token, &[crate::BASE, crate::BASE_ALT, crate::BASE]).await
+}
+
+async fn metadata_from(client: &reqwest::Client, token: &str, origins: &[&str]) -> Result<String, &'static str> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut resp = None;
-    // 29.09 (владелец: на Маке постоянно «по сохранённым настройкам»): вторая попытка - через NL-2 (n2.insellers.su -> тот же
-    // бэкенд по WG): если оператор режет адрес NL-1, свежие настройки придут другим путём
-    for (i, base) in [crate::BASE, crate::BASE_ALT, crate::BASE].iter().enumerate() {
+    let mut reason = "route_network";
+    for (i, base) in origins.iter().enumerate() {
         if i > 0 { tokio::time::sleep(Duration::from_millis(250)).await; }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() { break; }
         let start = std::time::Instant::now();
-        let response = client.get(format!("{}/api/app/sub", base)).header("X-App-Token", token)
+        let response = client.get(format!("{base}/api/app/sub")).header("X-App-Token", token)
             .timeout(remaining.min(Duration::from_secs(4))).send().await;
         crate::remote_log("vpn.metadata_request", json!({"try":i+1, "ms":start.elapsed().as_millis() as u64,
             "status":response.as_ref().ok().map(|r| r.status().as_u16()),
             "timeout":response.as_ref().err().is_some_and(|e| e.is_timeout())}));
-        match response {
-            Ok(r) if r.status().is_server_error() => continue,   // 26.09: 502 на рестарте сервера - повтор, а не «ответил неверно»
-            Ok(r) if *base == crate::BASE_ALT && !r.status().is_success() && r.status().as_u16() != 401 => continue,   // запасной ещё не настроен
-            Ok(r) => { resp = Some(r); break; }
-            Err(_) => continue,
+        let r = match response {
+            Ok(r) => r,
+            Err(e) => { reason = if e.is_timeout() { "route_timeout" } else { "route_network" }; continue; }
+        };
+        match r.status().as_u16() {
+            401 => return Err("session_expired"),
+            403 => return Err("device_denied"),
+            429 => return Err("rate_limited"),
+            408 | 504 => { reason = "route_timeout"; continue; }
+            404 if i == 1 => continue,
+            400..=499 => return Err("device_denied"),
+            200 => (),
+            _ => { reason = "route_network"; continue; }
+        }
+        // Headers alone are not success. A stale gateway may return HTML or
+        // close a 200 response early. Never treat an explicit null as a retry.
+        let body = match r.bytes().await {
+            Ok(bytes) => bytes,
+            Err(e) => { reason = if e.is_timeout() { "route_timeout" } else { "route_network" }; continue; }
+        };
+        let data = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+        match data.get("sub") {
+            Some(Value::String(url)) if url.starts_with("https://") => return Ok(url.clone()),
+            Some(Value::Null) => return Err("routes_pending"),
+            _ => reason = "route_payload",
         }
     }
-    let sub: Value = resp.ok_or("Нет связи с сервером".to_string())?
-        .json().await.map_err(|_| "Сервер ответил неверно".to_string())?;
-    Ok(sub["sub"].as_str().ok_or("Нет активной подписки")?.to_string())
+    Err(reason)
 }
 
 pub fn set_wanted(app: &AppHandle, v: bool) {
@@ -1398,7 +1427,7 @@ async fn start_with_expected(app: AppHandle, user_requested: bool, expected: Opt
     crate::remote_log("vpn.start_begin", json!({"manual": user_requested}));
     let initial_generation = expected.unwrap_or_else(|| cur_gen(&app));
     if cur_gen(&app) != initial_generation || (expected.is_some() && !wanted(&app)) { return Err("CANCELLED".into()); }
-    let mut result = start_once(app.clone(), if user_requested { Some(stopped.clone()) } else { None }, initial_generation).await;
+    let mut result = start_once(app.clone(), if user_requested { Some(stopped.clone()) } else { None }, initial_generation, false).await;
     #[cfg(target_os = "macos")]
     if result.as_ref().is_err_and(|e| e.starts_with("TUN_FAILED:")) {
         // Cold boot/tethering can fail after the proxy works but before the
@@ -1419,7 +1448,7 @@ async fn start_with_expected(app: AppHandle, user_requested: bool, expected: Opt
             // Never adopt the newer generation of a user's Cancel, including
             // a Cancel racing with cleanup or the settling delay.
             result = if cur_gen(&app) != retry_generation { Err("CANCELLED".into()) }
-                else { start_once(app.clone(), if user_requested { Some(stopped.clone()) } else { None }, retry_generation).await };
+                else { start_once(app.clone(), if user_requested { Some(stopped.clone()) } else { None }, retry_generation, true).await };
         }
     }
     crate::remote_log("vpn.start_end", json!({"result": if result.is_ok() { "connected" } else { "failed" }, "err": result.as_ref().err()}));
@@ -1440,7 +1469,7 @@ async fn start_with_expected(app: AppHandle, user_requested: bool, expected: Opt
     result
 }
 
-async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stopped>, my_gen: u32) -> Result<(), String> {
+async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stopped>, my_gen: u32, tun_retry: bool) -> Result<(), String> {
     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); } // queued recovery cannot adopt a newer Cancel/Connect
     let bootstrap_error = |e: String| format!("BOOTSTRAP:{e}");
     let token = crate::load_token();
@@ -1713,7 +1742,9 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             // The direct encrypted resolver must not be recaptured by our TUN.
             if !bypass.iter().any(|value| value == ip) { bypass.push(ip.to_string()); }
         }
-        let dns = if is_awg || naive_profile.as_ref().map(crate::naive::requires_tcp_dns).unwrap_or(false) { "tcp" } else { "udp" };
+        // Both DNS transports still go through the selected SOCKS core and
+        // its split resolver. Never fall back to a direct resolver.
+        let dns = if tun_retry || is_awg || naive_profile.as_ref().map(crate::naive::requires_tcp_dns).unwrap_or(false) { "tcp" } else { "udp" };
         let d2 = dir.clone();
         let r = tauri::async_runtime::spawn_blocking(move || {
             if !helper_ready { crate::tun::install(&d2)?; }
@@ -1730,17 +1761,26 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                 let mut probe_bytes = 0;
                 let mut probe_ms = 0;
                 notify(&app, "connecting", "Проверяем доступ к сайтам…");
-                let attempts = if switched { 2 } else { 3 };
+                let attempts = if switched || cfg!(target_os = "macos") { 2 } else { 3 };
                 for i in 0..attempts {
-                    let delay = if switched { 350 + 650 * i } else { 1000 + 1500 * i };
+                    let delay = if switched || cfg!(target_os = "macos") { 350 + 650 * i } else { 1000 + 1500 * i };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     // stop() already removed this TUN/core when it changed the
                     // generation. StartGuard prevents a new startup until return.
                     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
-                    let result = crate::traffic_probe::check_routed(32_768, Duration::from_secs(if switched { 5 } else { 8 })).await;
+                    let result = crate::traffic_probe::check_routed(32_768, Duration::from_secs(if switched || cfg!(target_os = "macos") { 5 } else { 8 })).await;
                     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
                     (ok, probe_bytes, probe_ms, why) = result;
-                    if ok { break; }
+                    // A helper exit can leave a perfectly healthy direct
+                    // internet connection. Never count that as a VPN success.
+                    if ok && !tauri::async_runtime::spawn_blocking(crate::tun::ping).await.unwrap_or(false) {
+                        ok = false;
+                        why = "helper_stopped".into();
+                    }
+                    if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
+                    crate::remote_log("vpn.routed_check", json!({"try":i+1, "dns":dns,
+                        "bytes":probe_bytes, "ms":probe_ms, "ok":ok, "reason":why}));
+                    if ok || why == "helper_stopped" { break; }
                 }
                 if ok { tun_on = true; crate::remote_log("vpn.tun_on", json!({"dns": dns, "how": "external_https32k", "bytes": probe_bytes, "ms": probe_ms})); }
                 else {

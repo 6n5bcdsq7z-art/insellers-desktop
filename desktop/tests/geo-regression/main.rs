@@ -20,6 +20,8 @@ static PROBES:std::sync::Mutex<std::collections::VecDeque<(bool,u64,u64,String)>
 async fn probe_real_t(_:&str,_:u64)->(bool,u64,u64,String){PROBES.lock().unwrap().pop_front().expect("unexpected extra probe")}
 include!(concat!(env!("OUT_DIR"),"/connection.rs"));
 include!(concat!(env!("OUT_DIR"),"/subscription.rs"));
+fn remote_log(_: &str, _: Value) {}
+include!(concat!(env!("OUT_DIR"),"/metadata.rs"));
 async fn serve_once(code:u16, body:&'static str)->String {
  use tokio::io::{AsyncReadExt,AsyncWriteExt};
  let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=l.local_addr().unwrap();
@@ -35,6 +37,15 @@ async fn serve_once(code:u16, body:&'static str)->String {
  assert_eq!(subscription_mirror("https://direct.insellers.su/sub/key?auto=1"),Some("https://n2.insellers.su/sub/key?auto=1".into()));
  assert_eq!(subscription_mirror("https://direct.insellers.su.evil/sub"),None);
  let client=reqwest::Client::builder().no_proxy().build().unwrap();
+ for (code,body) in [(200,"<html>"),(502,"bad"),(408,"timeout")] {
+    let a=serve_once(code,body).await;
+    let b=serve_once(200,r#"{"sub":"https://vpn.insellers.su/vpn/test"}"#).await;
+    assert_eq!(metadata_from(&client,"fixture",&[&a,&b]).await.unwrap(),"https://vpn.insellers.su/vpn/test");
+ }
+ for (code,reason) in [(401,"session_expired"),(403,"device_denied"),(429,"rate_limited"),(200,"routes_pending")] {
+    let a=serve_once(code,r#"{"sub":null}"#).await;
+    assert_eq!(metadata_from(&client,"fixture",&[&a,"invalid://unused"]).await.unwrap_err(),reason);
+ }
  let fail=serve_once(503,"temporary").await;let ok=serve_once(200,"fixture-config").await;
  assert_eq!(subscription_endpoints(&client,vec![fail,ok]).await.unwrap(),("fixture-config".into(),false));
  let denied=serve_once(403,"denied").await;

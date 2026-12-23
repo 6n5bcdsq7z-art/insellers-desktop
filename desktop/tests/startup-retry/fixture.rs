@@ -42,9 +42,9 @@ mod vpn_handover {
 mod tauri { pub mod async_runtime {
     pub async fn spawn_blocking<F: FnOnce() -> R, R>(f: F) -> Result<R, String> { Ok(f()) }
 } }
-async fn start_once(app: AppHandle, handover: Option<vpn_handover::Stopped>, expected: u32) -> Result<(), String> {
+async fn start_once(app: AppHandle, handover: Option<vpn_handover::Stopped>, expected: u32, tun_retry: bool) -> Result<(), String> {
     if cur_gen(&app) != expected { return Err("CANCELLED".into()); }
-    app.0.calls.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(tun_retry, app.0.calls.fetch_add(1, Ordering::SeqCst) != 0);
     // Production start_once performs one own cleanup before attempting TUN.
     cancel(&app);
     if app.0.displaced { handover.unwrap().lock().unwrap().push("previous VPN".into()); }
