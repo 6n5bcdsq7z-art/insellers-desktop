@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub const HELPER_VERSION: &str = "8";   // Replace the privileged bundle with sing-box 1.14.3.
+pub const HELPER_VERSION: &str = "9";   // v8 stays compatible when no apps are excluded.
 const HELPER_ADDR: &str = "127.0.0.1:38811";
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static BYPASS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -47,8 +47,8 @@ fn call(req: &Value, timeout_s: u64) -> Option<Value> {
 }
 
 /// Помощник поставлен и нужной версии.
-pub fn helper_ok() -> bool {
-    call(&json!({"cmd": "version"}), 5).and_then(|v| v["version"].as_str().map(|x| x == HELPER_VERSION)).unwrap_or(false)
+fn helper_ok(needs_apps: bool) -> bool {
+    call(&json!({"cmd": "version"}), 5).and_then(|v| v["version"].as_str().map(|x| x == HELPER_VERSION || (!needs_apps && x == "8"))).unwrap_or(false)
 }
 
 /// Поддерживается ли TUN на этой системе (Linux - пока только системный прокси).
@@ -61,8 +61,8 @@ fn declined(dir: &PathBuf) -> bool {
 }
 
 /// Поставить помощника (один раз, с правами администратора). Ok(()) - стоит и отвечает.
-pub fn install(dir: &PathBuf) -> Result<(), String> {
-    if helper_ok() { return Ok(()); }
+pub fn install(dir: &PathBuf, needs_apps: bool) -> Result<(), String> {
+    if helper_ok(needs_apps) { return Ok(()); }
     if declined(dir) { return Err("права администратора не даны (спросим снова через 7 дней)".into()); }
     let exe_dir = std::env::current_exe().map_err(|e| e.to_string())?.parent().map(|p| p.to_path_buf()).ok_or("нет папки приложения")?;
     let hd = helper_dir();
@@ -74,7 +74,7 @@ pub fn install(dir: &PathBuf) -> Result<(), String> {
         return Err(e);
     }
     for _ in 0..20 {
-        if helper_ok() { return Ok(()); }
+        if helper_ok(needs_apps) { return Ok(()); }
         std::thread::sleep(Duration::from_millis(500));
     }
     Err("помощник не запустился".into())
@@ -156,11 +156,11 @@ Start-ScheduledTask -TaskName 'INSELLERS VPN Helper'
 }
 
 /// Поднять TUN на SOCKS-вход ядра. dns: "udp" (xray - DNS-модуль с фильтрами) или "tcp" (wireproxy).
-pub fn up(socks: u16, bypass: &[String], dns: &str) -> Result<(), String> {
+pub fn up(socks: u16, bypass: &[String], dns: &str, apps: &std::collections::BTreeSet<String>) -> Result<(), String> {
     let token = std::fs::read_to_string(helper_dir().join("token")).map_err(|_| "нет ключа помощника".to_string())?;
-    let r = call(&json!({"cmd": "up", "token": token.trim(), "socks": socks, "bypass": bypass, "dns": dns}), 20)
+    let r = call(&json!({"cmd": "up", "token": token.trim(), "socks": socks, "bypass": bypass, "dns": dns, "apps": apps}), 20)
         .ok_or("помощник не ответил")?;
-    if r["ok"].as_bool().unwrap_or(false) {
+    if r["ok"].as_bool().unwrap_or(false) && (apps.is_empty() || r["version"] == HELPER_VERSION) {
         *BYPASS.lock().unwrap() = bypass.to_vec();
         ACTIVE.store(true, Ordering::SeqCst);
         Ok(())

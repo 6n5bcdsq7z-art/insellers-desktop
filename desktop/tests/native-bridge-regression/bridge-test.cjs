@@ -14,7 +14,10 @@ for(const origin of ['https://vpn.insellers.su','https://ads.example']){const s=
 const s=setup('https://vpn.insellers.su'),bridge=s.ctx.window.InsellersNative;
 assert(bridge);assert.equal(bridge.getToken(),'fixture.token.value');n++;
 assert.equal(typeof bridge.getDiag,'function','Desktop must expose actual path_now to the shared protocol confirmation');n++;
-const cases=[['disconnect','vpn_disconnect',[]],['connect','vpn_connect',[]],['login','login',[]],['setToken','set_token',['fixture.token.value']],['checkUpdate','check_update',[]],['setPref','set_pref',['reconnect',true]],['setTheme','set_theme',['light']],['setLang','set_lang',['en']],['probe','probe',[]],['probeFunnel','probe_funnel',[]],['probeVariants','probe_variants',[]],['probeVariantsBackground','probe_variants_background',[]]];
+bridge.openLocalRoutes({sites:['example.test'],apps:['not-a-local-input']}); s.drain();
+assert.equal(new URL(s.location.href,'https://vpn.insellers.su').searchParams.get('a'),'{}');
+assert.equal(bridge.saveLocalRoutes,undefined); assert.equal(bridge.getLocalRoutes,undefined);
+const cases=[['openLocalRoutes','open_local_routes',[]],['disconnect','vpn_disconnect',[]],['connect','vpn_connect',[]],['login','login',[]],['setToken','set_token',['fixture.token.value']],['checkUpdate','check_update',[]],['setPref','set_pref',['reconnect',true]],['setTheme','set_theme',['light']],['setLang','set_lang',['en']],['probe','probe',[]],['probeFunnel','probe_funnel',[]],['probeVariants','probe_variants',[]],['probeVariantsBackground','probe_variants_background',[]]];
 let nonce=null;
 for(const [method,cmd,args]of cases){bridge[method](...args);s.drain();const u=new URL(s.location.href,'https://vpn.insellers.su');assert.equal(u.pathname,'/__native/'+cmd);assert(/^[0-9a-f]{64}$/.test(u.searchParams.get('n')));if(nonce===null)nonce=u.searchParams.get('n');assert.equal(u.searchParams.get('n'),nonce);assert.doesNotThrow(()=>JSON.parse(u.searchParams.get('a')));n++;}
 s.intervals[0]();s.drain();assert.equal(new URL(s.location.href,'https://vpn.insellers.su').pathname,'/__native/page_alive');assert.equal(new URL(s.location.href,'https://vpn.insellers.su').searchParams.get('n'),nonce);n++;
@@ -49,3 +52,15 @@ assert.equal(picker.getTunnelSessionTraffic(),'');
 emit('ins:vpn',{state:'disconnected'});
 assert.equal(device.__INS_TRAFFIC,null);
 console.log('PASS desktop traffic bridge and stale session cleanup');
+
+let backCount = 0;
+s.ctx.history = {state:null, back(){backCount++;}};
+const key = (k, options={}) => s.ctx.window.dispatchEvent({type:'keydown',isTrusted:true,key:k,preventDefault(){},...options});
+key('BrowserBack');
+assert.equal(backCount,0,'root never returns to splash/login');
+s.ctx.history.state={insDialog:true}; key('BrowserBack');
+s.ctx.history.state={insSheet:1}; key('ArrowLeft',{altKey:true});
+s.ctx.history.state={insPage:'speed'}; key('[',{metaKey:true});
+key('ArrowLeft'); key('BrowserBack',{repeat:true}); key('BrowserBack',{isTrusted:false});
+assert.equal(backCount,3);
+console.log('PASS desktop back shortcuts respect app history and root');

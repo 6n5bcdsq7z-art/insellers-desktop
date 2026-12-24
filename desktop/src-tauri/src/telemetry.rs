@@ -37,7 +37,8 @@ pub fn attempt(server: &str) {
     *ATTEMPT.lock().unwrap() = id.clone();
     ATTEMPT_AT.store(crate::now_ms(), Ordering::Relaxed); RESULTED.store(0, Ordering::Relaxed); CONNECTED_AT.store(0, Ordering::Relaxed);
     let trig = { let mut t = TRIGGER.lock().unwrap(); let v = if t.is_empty() { "auto".to_string() } else { t.clone() }; t.clear(); v };
-    crate::remote_log("vpn.attempt", json!({"attempt_id": id, "path": protocol(), "protocol": protocol(), "server": if server.is_empty() { self::server() } else { server.to_string() }, "trigger": trig}));
+    // Selection runs after attempt(). Never attribute the previous tunnel to this request.
+    crate::remote_log("vpn.attempt", json!({"attempt_id": id, "path": "unknown", "protocol": "unknown", "server": server, "trigger": trig}));
 }
 
 pub fn result(res: &str, stage: &str, code: &str) {

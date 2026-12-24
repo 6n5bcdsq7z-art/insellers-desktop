@@ -817,7 +817,7 @@ fn reconnect_retry(app: &AppHandle, t_ev: u64, reason: &'static str) {
                 }
                 Err(e) if e == "CANCELLED" || e == "BUSY" => return,
                 Err(e) if e.starts_with("OTHER_VPN:") => {
-                    notify(&b, "disconnected", "Активно другое подключение");
+                    notify(&b, "disconnected", e.trim_start_matches("OTHER_VPN:"));
                     return;
                 }
                 Err(e) => {
@@ -1199,13 +1199,14 @@ async fn fetch_ad_hosts(client: &reqwest::Client, dir: &PathBuf) {
 }
 
 /// Запустить маршрутизатор (свой слот, не трогает основной процесс wireproxy).
-fn launch_router(app: &AppHandle, dir: &PathBuf) -> Result<(), String> {
-    launch_router_value(app, dir, &router_config(dir))
+fn launch_router(app: &AppHandle, dir: &PathBuf, routes: &crate::local_routes::Routes) -> Result<(), String> {
+    launch_router_value(app, dir, &router_config(dir), routes)
 }
 
-fn launch_router_value(app: &AppHandle, dir: &PathBuf, config: &Value) -> Result<(), String> {
+fn launch_router_value(app: &AppHandle, dir: &PathBuf, config: &Value, routes: &crate::local_routes::Routes) -> Result<(), String> {
     let mut config = config.clone();
     crate::session_traffic::enable(&mut config, METRICS_PORT);
+    routes.apply(&mut config);
     let p = dir.join("router.json");
     if !crate::private_file::write_private(&p, &config.to_string()) { return Err("Не удалось сохранить маршруты".into()); }
     let (mut rx, child) = app.shell().sidecar("xray").map_err(|e| e.to_string())?
@@ -1361,7 +1362,12 @@ fn publish_status(state: &str, msg: &str, code: &str, path: &str, connection_wan
     if state == "connected" && !connection_wanted { return None; }
     let path = if state == "connected" { path } else { "" };
     *PUBLIC_STATUS.lock().unwrap() = (state.into(), msg.into(), code.into(), path.into());
-    Some(status_message(state, msg, code, path))
+    let mut js = status_message(state, msg, code, path);
+    // A snapshot on page load or focus must never reopen a dismissed dialog.
+    if state == "error" && code == "other_vpn" && msg.starts_with("Активно другое подключение") {
+        js.push_str(";window.dispatchEvent(new CustomEvent('ins:desktop-vpn-conflict'))");
+    }
+    Some(js)
 }
 pub(crate) fn replay_status_script() -> String {
     let s = PUBLIC_STATUS.lock().unwrap();
@@ -1378,7 +1384,7 @@ pub fn notify_code(app: &AppHandle, state: &str, msg: &str, code: &str) {
     } else { &tag };
     let Some(js) = publish_status(state, msg, code, actual, wanted(app)) else { return; };
     // 30.09: сбой подключения - воронка связи мимо туннеля (если сервер её включил этому человеку), не чаще раза в 15 мин
-    if state == "error" && code != "guest_expired" {
+    if state == "error" && !matches!(code, "guest_expired" | "other_vpn") {
         if let Ok(d) = data_dir(app) {
             tauri::async_runtime::spawn(async move { crate::probe::after_failure(d).await; });
         }
@@ -1469,7 +1475,7 @@ async fn start_with_expected(app: AppHandle, user_requested: bool, expected: Opt
     result
 }
 
-async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stopped>, my_gen: u32, tun_retry: bool) -> Result<(), String> {
+async fn start_once(app: AppHandle, _handover: Option<crate::vpn_handover::Stopped>, my_gen: u32, tun_retry: bool) -> Result<(), String> {
     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); } // queued recovery cannot adopt a newer Cancel/Connect
     let bootstrap_error = |e: String| format!("BOOTSTRAP:{e}");
     let token = crate::load_token();
@@ -1534,9 +1540,11 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         match got {
             Ok(conf) => {
                 let p = dir.join("awg.conf");
-                std::fs::write(&p, &conf).map_err(|e| bootstrap_error(e.to_string()))?;
+                if !crate::private_file::write_private(&p, &conf) { return Err(bootstrap_error("Не удалось сохранить настройки".into())); }
                 // 28.09 (00000c): с маршрутизатором wireproxy слушает только внутренний SOCKS, вход 38808/38809 - у маршрутизатора
-                let _ = std::fs::write(dir.join("awg-inner.conf"), awg_inner(&conf));
+                if !crate::private_file::write_private(&dir.join("awg-inner.conf"), &awg_inner(&conf)) {
+                    return Err(bootstrap_error("Не удалось сохранить настройки".into()));
+                }
                 Some(p)
             }
             Err(e) => {
@@ -1581,20 +1589,21 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
     }
     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
     // Only an explicit Connect action may stop a known foreign Network Extension.
-    let manual_handover = handover.is_some();
     let mut switched = false;
     #[cfg(target_os = "macos")]
     let mut new_interface = None;
+    let device_routes = crate::route_editor::saved();
+    let needs_apps = !device_routes.apps.is_empty();
     let mut helper_ready = false;
     let mut conflicts = tauri::async_runtime::spawn_blocking(external_connection).await.unwrap_or_default();
     #[cfg(target_os = "macos")]
     if !conflicts.is_empty() {
-        if let Some(stopped) = handover {
+        if let Some(stopped) = _handover {
             // Do not tear down the working service for an authorization dialog.
             if !crate::pref("tun_off") {
                 notify(&app, "connecting", "Проверяем разрешение macOS…");
                 let path = dir.clone();
-                let install = tauri::async_runtime::spawn_blocking(move || crate::tun::install(&path));
+                let install = tauri::async_runtime::spawn_blocking(move || crate::tun::install(&path, needs_apps));
                 let installed = tokio::time::timeout(Duration::from_secs(35), install).await;
                 if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
                 if !matches!(installed, Ok(Ok(Ok(())))) {
@@ -1625,8 +1634,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         }
     }
     if !conflicts.is_empty() {
-        let advice = if manual_handover { "Не удалось безопасно переключить его автоматически; отключите это соединение в его приложении" } else { "Для переключения нажмите «Включить»" };
-        return Err(format!("OTHER_VPN:Подключён {}. {}", conflicts.join(", "), advice));
+        return Err(format!("OTHER_VPN:{}", crate::connection_guard::conflict_message(&conflicts)));
     }
     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
     stop_transport(&app);
@@ -1647,7 +1655,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let settings = engine.as_str().map(str::to_owned).unwrap_or_else(|| engine.to_string());
         if !crate::private_file::write_private(&path, &settings) { return Err("Не удалось сохранить настройки".into()); }
         let launched = launch(&app, crate::naive::binary_name(&choice), vec![path.to_string_lossy().to_string()], &dir)
-            .and_then(|_| launch_router_value(&app, &dir, &router));
+            .and_then(|_| launch_router_value(&app, &dir, &router, &device_routes));
         if let Err(e) = launched { kill_child(&app); let _ = std::fs::remove_file(&path); return Err(e); }
         if cur_gen(&app) != my_gen { kill_child(&app); let _ = std::fs::remove_file(&path); return Err("CANCELLED".into()); }
         let passed = link_ok_within(15).await;
@@ -1663,7 +1671,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let mut routed = false;
         if AWG_ROUTER && inner.exists() {
             launch(&app, "wireproxy", vec!["-c".into(), inner.to_string_lossy().to_string()], &dir)?;
-            match launch_router(&app, &dir) {
+            match launch_router(&app, &dir, &device_routes) {
                 Ok(()) => routed = true,
                 Err(e) => { crate::remote_log("vpn.router_fail", json!({"err": e})); kill_child(&app); }
             }
@@ -1674,7 +1682,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         crate::remote_log("vpn.awg_router", json!({"on": routed}));
         if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
         // 29.09 (владелец): на слабой сети рукопожатие AWG съедало треть из 9 с - AWG даём 15 с
-        if link_ok_within(15).await { is_awg = true; set_cur_path("awg"); }
+        if link_ok_within(15).await { is_awg = true; set_cur_path("awg"); set_cur_desc("awg"); }
         else {
             kill_child(&app);
             if choice == "amneziawg" { return Err("AmneziaWG не отвечает. Выберите другой сервер или протокол".into()); }
@@ -1702,7 +1710,12 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             if i > 0 { notify(&app, "connecting", &format!("Путь не отвечает - пробуем другой ({}/{})…", i + 1, total)); }
             let bytes = serde_json::to_vec(&cfg).unwrap();
-            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+            // Cache only the pristine profile. Deleted exceptions must not
+            // reappear on offline reconnect. Runtime files contain credentials.
+            device_routes.apply(&mut cfg);
+            if !crate::private_file::write_private(&path, &cfg.to_string()) {
+                return Err("Не удалось сохранить настройки".into());
+            }
             launch(&app, "xray", vec!["run".into(), "-c".into(), path.to_string_lossy().to_string()], &dir)?;
             if cur_gen(&app) != my_gen { kill_child(&app); return Err("CANCELLED".into()); }
             let desc = path_desc(&cfg);
@@ -1746,9 +1759,10 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         // its split resolver. Never fall back to a direct resolver.
         let dns = if tun_retry || is_awg || naive_profile.as_ref().map(crate::naive::requires_tcp_dns).unwrap_or(false) { "tcp" } else { "udp" };
         let d2 = dir.clone();
+        let apps = device_routes.apps.clone();
         let r = tauri::async_runtime::spawn_blocking(move || {
-            if !helper_ready { crate::tun::install(&d2)?; }
-            crate::tun::up(SOCKS_PORT, &bypass, dns)
+            if !helper_ready { crate::tun::install(&d2, needs_apps)?; }
+            crate::tun::up(SOCKS_PORT, &bypass, dns, &apps)
         }).await.unwrap_or_else(|e| Err(e.to_string()));
         if cur_gen(&app) != my_gen { crate::tun::down(); kill_child(&app); return Err("CANCELLED".into()); }
         match r {
@@ -1836,6 +1850,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let mut tick = 0u32;
         loop {
             tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5))).await.ok();
+            if cur_gen(&w) != watch_gen || !wanted(&w) { break; }
             let now = crate::now_ms();
             if now.saturating_sub(last_tick) > 30_000 {
                 crate::remote_log("sys.wake", json!({"gap_s": now.saturating_sub(last_tick) / 1000, "tun": crate::tun::active()}));
@@ -1931,10 +1946,12 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
         let mut last_ok_log = 0u64;
         let mut manual_warned = 0u64;
         let mut slow_warned = 0u64;
+        let current_session = || cur_gen(&h) == watch_gen && wanted(&h);
         loop {
             if cur_gen(&h) != watch_gen || !wanted(&h) { break; }
             let mut ok = false;
             for u in ["http://cp.cloudflare.com/generate_204", "http://connectivitycheck.gstatic.com/generate_204", "https://vpn.insellers.su/probe/204"] {
+                if !current_session() { return; }
                 if let Ok(r) = client.get(u).send().await {
                     let s = r.status().as_u16();
                     if s == 204 || s == 200 { ok = true; break; }
@@ -1951,6 +1968,7 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                 let (mut rok, mut rb, mut rms, mut why) = crate::traffic_probe::check(port, 262_144, Duration::from_secs(15)).await;
                 if !rok && why != "core" && !why.starts_with("http ") {
                     tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(1500))).await.ok();
+                    if !current_session() { break; }
                     (rok, rb, rms, why) = crate::traffic_probe::check(port, 262_144, Duration::from_secs(15)).await;
                 }
                 if cur_gen(&h) != watch_gen || !wanted(&h) { break; }
@@ -2022,18 +2040,20 @@ async fn start_once(app: AppHandle, handover: Option<crate::vpn_handover::Stoppe
                             .and_then(|v| v.into_iter().next()),
                         Err(_) => None,
                     };
-                    if let Some((tag, cfg)) = fresh {
+                    if let Some((tag, mut cfg)) = fresh {
+                        let pristine = serde_json::to_vec(&cfg).unwrap_or_default();
+                        device_routes.apply(&mut cfg);
                         let bytes = serde_json::to_vec(&cfg).unwrap_or_default();
                         let p = h_dir.join("config.json");
                         let cur = std::fs::read(&p).unwrap_or_default();
-                        if !bytes.is_empty() && bytes != cur && cur_gen(&h) == watch_gen && wanted(&h) && std::fs::write(&p, &bytes).is_ok() {
+                        if !bytes.is_empty() && bytes != cur && cur_gen(&h) == watch_gen && wanted(&h) && crate::private_file::write_private_bytes(&p, &bytes) {
                             let from = cur_desc();
                             let desc = path_desc(&cfg);
                             kill_child(&h);
                             let up = launch(&h, "xray", vec!["run".into(), "-c".into(), p.to_string_lossy().to_string()], &h_dir).is_ok();
                             if up && link_ok().await {
                                 set_cur_path(&tag); set_cur_desc(&desc);
-                                let _ = save_profile(&h_last, &bytes, &h_token, &h_url, &h_choice);
+                                let _ = save_profile(&h_last, &pristine, &h_token, &h_url, &h_choice);
                                 crate::remote_log("vpn.path_order", json!({"from": from, "to": desc}));
                             } else {
                                 // новая не поднялась - полное переподключение (оно же вернёт рабочий путь)
