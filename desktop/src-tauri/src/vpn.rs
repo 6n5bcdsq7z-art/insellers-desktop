@@ -336,11 +336,26 @@ fn net_of(o: &Value) -> String { o.pointer("/streamSettings/network").and_then(|
 /// Конфигурация по выбору человека. «Автовыбор» - как отдал сервер (несколько путей, проверки observatory реальной
 /// загрузкой 32 КБ, leastLoad; порядок - центр диагностики для провайдера). Явный протокол («Быстрый» → Reality,
 /// «Стабильный» → XHTTP, «Для Wi-Fi» → hy2) - один путь без балансировщика.
+fn turbo_choice(choice: &str) -> bool {
+    let kind = if choice.starts_with("cfg:") { choice.split('|').nth(1).unwrap_or("") } else { choice };
+    matches!(kind, "hy2" | "hysteria2" | "hysteria")
+}
+
 fn pick_config(raw: Value, choice: &str) -> Value {
     let list: Vec<Value> = match raw { Value::Array(a) => a, v => vec![v] };
     if list.is_empty() { return Value::Null; }
     // «Автовыбор» (25.09): конфиг сервера как есть — несколько путей + проверки + балансировщик,
     // ядро само переключается на рабочий путь. Один путь — только при явном выборе протокола.
+    if turbo_choice(choice) {
+        // Keep same-protocol reserves on server-prepared profiles. A mixed
+        // catalogue or missing HY2 must never silently select its first proxy.
+        if let Some(cfg) = list.iter().find(|c| c["outbounds"].as_array().is_some_and(|a| a.iter().any(is_hy))) {
+            if cfg["outbounds"].as_array().is_some_and(|a| !a.iter().any(is_proxy)) {
+                return cfg.clone();
+            }
+        }
+    }
+    let choice = if turbo_choice(choice) { "hysteria2" } else { choice };
     if choice != "reality" && choice != "xhttp" && choice != "hysteria2" {
         let outs_of = |c: &Value| -> Vec<Value> { c["outbounds"].as_array().cloned().unwrap_or_default() };
         if let Some(c) = list.iter().find(|c| outs_of(c).iter().any(|o| is_proxy(o) || is_hy(o))) { return c.clone(); }
@@ -569,7 +584,7 @@ static HOT_CUR: Mutex<String> = Mutex::new(String::new());
 static HOT_BAD: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 fn set_cur_desc(d: &str) { *CUR_DESC.lock().unwrap() = d.to_string(); }
 pub(crate) fn cur_desc() -> String { CUR_DESC.lock().unwrap().clone() }
-fn manual_choice(choice: &str) -> bool { matches!(choice, "naive" | "tuic" | "mieru" | "anytls" | "trusttunnel") || choice == "amneziawg" || choice == "reality" || choice == "xhttp" || choice == "hysteria2" || choice.starts_with("cfg:") }
+fn manual_choice(choice: &str) -> bool { matches!(choice, "naive" | "tuic" | "mieru" | "anytls" | "trusttunnel") || choice == "amneziawg" || choice == "reality" || choice == "xhttp" || turbo_choice(choice) || choice.starts_with("cfg:") }
 
 /// Описание пути для центра диагностики: вид@адрес (xhttp@212.34.151.212); у балансировщика - "auto".
 fn path_desc(c: &Value) -> String {
@@ -964,7 +979,12 @@ async fn xray_candidates(app: &AppHandle, client: &reqwest::Client, url: &str, o
         }
         prepared = false;
     } else {
-        raw_cands.push(cached.ok_or_else(|| "Нет сохранённой конфигурации для этого выбора. Повторите подключение при доступной подписке".to_string())?);
+        let cached = cached.ok_or_else(|| "Нет сохранённой конфигурации для этого выбора. Повторите подключение при доступной подписке".to_string())?;
+        if turbo_choice(choice) {
+            let selected = pick_config(cached, choice);
+            if selected.is_null() { return Err("В сохранённом профиле нет выбранного протокола".into()); }
+            raw_cands.push(selected);
+        } else { raw_cands.push(cached); }
     }
     let geo = if prepared { true } else { ensure_geo(app, dir).await };
     #[cfg(target_os = "macos")]
@@ -1775,16 +1795,56 @@ async fn start_once(app: AppHandle, _handover: Option<crate::vpn_handover::Stopp
                 let mut probe_bytes = 0;
                 let mut probe_ms = 0;
                 notify(&app, "connecting", "Проверяем доступ к сайтам…");
-                let attempts = if switched || cfg!(target_os = "macos") { 2 } else { 3 };
+                let attempts = if cfg!(target_os = "macos") && !switched { 2 } else { 3 };
+                #[cfg(target_os = "macos")]
+                let mut recovery = crate::vpn_handover::Recovery::default();
                 for i in 0..attempts {
+                    #[cfg(target_os = "macos")]
+                    if switched && i == 2 {
+                        // One last bounded transfer on this same TUN only. Never
+                        // stop a returning Network Extension or redial a profile.
+                        if !recovery.take() || cur_gen(&app) != my_gen { break; }
+                        let clear = tauri::async_runtime::spawn_blocking(|| external_connection().is_empty() && crate::tun::ping())
+                            .await.unwrap_or(false);
+                        if !clear { break; }
+                    }
                     let delay = if switched || cfg!(target_os = "macos") { 350 + 650 * i } else { 1000 + 1500 * i };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     // stop() already removed this TUN/core when it changed the
                     // generation. StartGuard prevents a new startup until return.
                     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
+                    #[cfg(target_os = "macos")]
+                    let result = {
+                        // Keep the current tunnel and selected core alive while macOS
+                        // replaces the old DNS service. No direct network fallback.
+                        let mut ready = Err("tun_route_pending");
+                        let until = std::time::Instant::now() + Duration::from_secs(2);
+                        for sample in 0..6 {
+                            if std::time::Instant::now() >= until { break; }
+                            if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
+                            ready = tauri::async_runtime::spawn_blocking(crate::vpn_handover::system_path)
+                                .await.unwrap_or(Err("tun_route_pending"));
+                            if ready.is_ok() || sample == 5 { break; }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
+                        match ready {
+                            Err(reason) => (false, 0, 0, reason.into()),
+                            Ok(iface) => {
+                                let probe = crate::traffic_probe::check_bound(&iface, 32_768, Duration::from_secs(if i == 2 { 3 } else { 5 })).await;
+                                if probe.0 && tauri::async_runtime::spawn_blocking(crate::vpn_handover::system_path)
+                                    .await.ok().and_then(Result::ok).as_ref() != Some(&iface) {
+                                    (false, probe.1, probe.2, "tun_path_changed".into())
+                                } else { probe }
+                            }
+                        }
+                    };
+                    #[cfg(not(target_os = "macos"))]
                     let result = crate::traffic_probe::check_routed(32_768, Duration::from_secs(if switched || cfg!(target_os = "macos") { 5 } else { 8 })).await;
                     if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
                     (ok, probe_bytes, probe_ms, why) = result;
+                    #[cfg(target_os = "macos")]
+                    if switched { recovery.observe(ok, probe_bytes, &why); }
                     // A helper exit can leave a perfectly healthy direct
                     // internet connection. Never count that as a VPN success.
                     if ok && !tauri::async_runtime::spawn_blocking(crate::tun::ping).await.unwrap_or(false) {
@@ -1796,6 +1856,7 @@ async fn start_once(app: AppHandle, _handover: Option<crate::vpn_handover::Stopp
                         "bytes":probe_bytes, "ms":probe_ms, "ok":ok, "reason":why}));
                     if ok || why == "helper_stopped" { break; }
                 }
+                if cur_gen(&app) != my_gen { return Err("CANCELLED".into()); }
                 if ok { tun_on = true; crate::remote_log("vpn.tun_on", json!({"dns": dns, "how": "external_https32k", "bytes": probe_bytes, "ms": probe_ms})); }
                 else {
                     let st = tauri::async_runtime::spawn_blocking(crate::tun::status).await.unwrap_or_default();

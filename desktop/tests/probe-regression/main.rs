@@ -50,6 +50,10 @@ async fn main(){
  assert_eq!(combine_instagram(None,Some(false)),None);
  assert_eq!(combine_instagram(Some(false),Some(false)),Some(false));
  println!("PASS Instagram fallback and redirect boundaries");
+ assert!(chatgpt_page(b"<html><title>ChatGPT</title>"));
+ for body in ["OK", "<html>Access denied", "<html><title>ChatGPT</title>cf-chl-", "<html>Just a moment cdn.oaistatic.com/"] {
+     assert!(!chatgpt_page(body.as_bytes()));
+ }
  manual_selection::run();
  cancellation::run();
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
