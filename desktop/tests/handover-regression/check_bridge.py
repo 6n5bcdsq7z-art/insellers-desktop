@@ -21,8 +21,4 @@ click(true,true);clock+=30001;connect();assert.equal(calls.pop(),false);
 console.log('actual bridge: automatic, synthetic, unrelated, manual, consumed, expired PASS');
 """.replace('LOGIC',logic).replace('BODY',connect)
 subprocess.run(['node','-e',test],check=True)
-# Current owner policy forbids connecting on startup, including after update.
-setup=s.split(".setup(|app| {",1)[1].split(".build(tauri::generate_context!())",1)[0]
-assert "build_main(app.handle())?" in setup
-assert not re.search(r"\b(?:vpn_connect(?:_mode)?|vpn::start(?:_user)?)\s*\(",setup)
-assert 'vpn_connect_mode(app, manual).await' in s
+assert 'telemetry::set_trigger("startup"); let _ = vpn_connect_mode(h, false).await;' in s

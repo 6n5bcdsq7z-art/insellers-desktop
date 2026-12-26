@@ -18,10 +18,8 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -35,7 +33,7 @@ import (
 )
 
 const (
-	Version = "9" // Optional, exact process_path exclusions.
+	Version = "8" // Naive process bypass must be installed before activating its TUN.
 	Listen  = "127.0.0.1:38811"
 )
 
@@ -43,7 +41,6 @@ type req struct {
 	Cmd    string   `json:"cmd"`
 	Token  string   `json:"token"`
 	Socks  int      `json:"socks"`
-	Apps   []string `json:"apps"`
 	Bypass []string `json:"bypass"`
 	DNS    string   `json:"dns"`
 }
@@ -82,14 +79,6 @@ func token() string {
 
 // config - конфигурация sing-box (формат 1.12+; проверено sing-box check 1.14.3).
 func config(socks int, bypass []string, dns string) ([]byte, error) {
-	return configForApps(socks, bypass, dns, nil, runtime.GOOS)
-}
-
-func configForApps(socks int, bypass []string, dns string, apps []string, platform string) ([]byte, error) {
-	extra, err := appRules(apps, platform)
-	if err != nil {
-		return nil, err
-	}
 	cidr := []string{}
 	for _, b := range bypass {
 		ip := net.ParseIP(b)
@@ -148,10 +137,6 @@ func configForApps(socks int, bypass []string, dns string, apps []string, platfo
 			},
 			"final": "core",
 		},
-	}
-	if len(extra) > 0 {
-		route := c["route"].(map[string]any)
-		route["rules"] = append(route["rules"].([]any), extra...)
 	}
 	return json.MarshalIndent(c, "", "  ")
 }
@@ -275,21 +260,18 @@ func up(r req) error {
 	if !socksAlive(r.Socks) {
 		return fmt.Errorf("SOCKS-вход ядра не отвечает")
 	}
-	cfg, err := configForApps(r.Socks, r.Bypass, r.DNS, r.Apps, runtime.GOOS)
+	cfg, err := config(r.Socks, r.Bypass, r.DNS)
 	if err != nil {
 		return err
 	}
 	down("перезапуск")
-	// Never persist selected process paths in Program Files or sing-box logs.
-	cmd := exec.Command(sbPath(), "run", "-c", "stdin", "-D", dir)
-	cmd.Stdin = bytes.NewReader(cfg)
-	if len(r.Apps) == 0 {
-		lf, err := os.OpenFile(filepath.Join(dir, "sing-box.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-		if err == nil {
-			defer lf.Close()
-			cmd.Stdout, cmd.Stderr = lf, lf
-		}
+	p := filepath.Join(dir, "tun.json")
+	if err := os.WriteFile(p, cfg, 0600); err != nil {
+		return err
 	}
+	cmd := exec.Command(sbPath(), "run", "-c", p, "-D", dir)
+	lf, _ := os.OpenFile(filepath.Join(dir, "sing-box.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	cmd.Stdout, cmd.Stderr = lf, lf
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -351,8 +333,8 @@ func handle(c net.Conn) {
 		return
 	}
 	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
-	line, err := bufio.NewReader(io.LimitReader(c, 65537)).ReadBytes('\n')
-	if len(line) > 65536 || err != nil {
+	line, err := bufio.NewReader(c).ReadBytes('\n')
+	if err != nil && len(line) == 0 {
 		return
 	}
 	var r req

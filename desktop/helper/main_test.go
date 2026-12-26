@@ -5,7 +5,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -17,8 +16,6 @@ func testRoute(t *testing.T, raw []byte, domain, ip, process string, protocol ..
 		Route struct {
 			Rules []struct {
 				Domain   []string `json:"domain"`
-				Path     []string `json:"process_path"`
-				Suffix   []string `json:"domain_suffix"`
 				Process  []string `json:"process_name"`
 				CIDR     []string `json:"ip_cidr"`
 				Protocol string   `json:"protocol"`
@@ -50,12 +47,6 @@ func testRoute(t *testing.T, raw []byte, domain, ip, process string, protocol ..
 			continue
 		}
 		if len(r.Domain) > 0 && !contains(r.Domain, domain) {
-			continue
-		}
-		if len(r.Path) > 0 && !contains(r.Path, process) {
-			continue
-		}
-		if len(r.Suffix) > 0 && domain != r.Suffix[0] && !strings.HasSuffix(domain, "."+r.Suffix[0]) {
 			continue
 		}
 		if len(r.Process) > 0 && !contains(r.Process, process) {
@@ -156,49 +147,5 @@ func TestExportRuntimeFixture(t *testing.T) {
 	}
 	if err = os.WriteFile(filepath.Join(dir, "helper.json"), raw, 0600); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestExactAppsAndProtectedTraffic(t *testing.T) {
-	for platform, path := range map[string]string{
-		"darwin":  "/Applications/Browser.app/Contents/MacOS/Browser",
-		"windows": "C:\\Program Files\\Vendor\\Browser\\Application\\browser.exe",
-	} {
-		raw, err := configForApps(38808, []string{"192.0.2.7"}, "udp", []string{path}, platform)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if dir := os.Getenv("INSELLERS_HELPER_FIXTURE_DIR"); dir != "" {
-			if err := os.WriteFile(filepath.Join(dir, platform+".json"), raw, 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for _, c := range []struct{ process, domain, ip, proto, want string }{
-			{path, "example.org", "192.0.2.9", "tls", "direct"},
-			{path + "2", "example.org", "192.0.2.9", "tls", "core"},
-			{"browser.exe", "example.org", "192.0.2.9", "tls", "core"},
-			{"", "example.org", "192.0.2.9", "tls", "core"},
-			{path, "vpn.insellers.su", "192.0.2.7", "tls", "core"},
-			{path, "subdomain.insellers.su", "192.0.2.9", "tls", "core"},
-			{path, "example.org", "192.0.2.9", "dns", "hijack-dns"},
-			{path, "example.org", "2001:db8::1", "tls", "reject"},
-		} {
-			if got := testRoute(t, raw, c.domain, c.ip, c.process, c.proto); got != c.want {
-				t.Errorf("%v got %s", c, got)
-			}
-		}
-	}
-}
-
-func TestRefuseUnscopedSelections(t *testing.T) {
-	for _, path := range []string{"", "browser", "*.exe", "/tmp/Browser", "/Applications/Browser.app/Contents/MacOS/Helper", "/Applications/Terminal.app/Contents/MacOS/Terminal", "C:\\Windows\\System32\\cmd.exe", "C:\\Program Files\\Node\\node.exe", "C:\\Program Files\\Vendor\\..\\Browser\\Browser.exe"} {
-		for _, platform := range []string{"windows", "darwin", "linux"} {
-			if _, err := appRules([]string{path}, platform); err == nil {
-				t.Errorf("accepted %q for %s", path, platform)
-			}
-		}
-	}
-	if _, err := appRules(make([]string, 33), "darwin"); err == nil {
-		t.Fatal("unbounded selection")
 	}
 }

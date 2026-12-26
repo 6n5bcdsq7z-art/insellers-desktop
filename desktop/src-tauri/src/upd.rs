@@ -154,11 +154,14 @@ pub fn verify(data: &[u8], sig_b64: &str, pub_b64: &str) -> Result<(), String> {
 /// и обновление идёт полным пакетом, как раньше.
 #[cfg(target_os = "macos")]
 pub mod delta {
-    use std::io::Read;
-    use crate::update_package::mac::{Patch, MAX_TAR, sha256_hex, verified_gzip};
+    use std::io::{Read, Write};
 
     const BASE_FILE: &str = "update-base.tar.zst";
     const BASE_META: &str = "update-base.json";
+
+    fn sha256_hex(data: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, data).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
 
     /// Сохранить базу для следующего обновления: распакованный tar (из только что проверенного пакета).
     pub fn save_base_tar(tar: &[u8], version: &str) -> Result<(), String> {
@@ -174,50 +177,54 @@ pub mod delta {
     /// База из полного пакета (.app.tar.gz) после его проверки.
     pub fn save_base_from_tgz(tgz: &[u8], version: &str) -> Result<(), String> {
         let mut tar = Vec::with_capacity(tgz.len() * 3);
-        flate2::read::GzDecoder::new(tgz).take(MAX_TAR + 1).read_to_end(&mut tar).map_err(|e| e.to_string())?;
-        if tar.len() as u64 > MAX_TAR { return Err("oversized delta base".into()); }
+        flate2::read::GzDecoder::new(tgz).read_to_end(&mut tar).map_err(|e| e.to_string())?;
         save_base_tar(&tar, version)
     }
 
     fn load_base() -> Option<(String, String, Vec<u8>)> {
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(crate::data_path(BASE_META)?).ok()?).ok()?;
         let z = std::fs::read(crate::data_path(BASE_FILE)?).ok()?;
-        let size = meta["tar_size"].as_u64()?;
-        if !(1..=MAX_TAR).contains(&size) { return None; }
-        let tar = zstd::bulk::decompress(&z, size as usize).ok()?;
-        if tar.len() as u64 != size { return None; }
+        let size = meta["tar_size"].as_u64()? as usize;
+        let tar = zstd::bulk::decompress(&z, size + 1).ok()?;
         let sha = meta["tar_sha256"].as_str()?.to_string();
         if sha256_hex(&tar) != sha { return None; }
         Some((meta["version"].as_str()?.to_string(), sha, tar))
     }
 
     /// Готовый к установке .app.tar.gz, собранный из базы и патча (подпись проверена), или None - качать полный.
-    pub async fn try_update(update: &tauri_plugin_updater::Update, pubkey: &str, tunnel_ok: bool, progress: impl FnMut(u64)) -> Option<Vec<u8>> {
+    pub async fn try_update(download_url: &str, pubkey: &str, tunnel_ok: bool, progress: impl FnMut(u64)) -> Option<Vec<u8>> {
         let t0 = std::time::Instant::now();
         let (base_ver, base_sha, base_tar) = tauri::async_runtime::spawn_blocking(load_base).await.ok()??;
-        if base_ver != update.current_version { return None; }
-        let dir = update.download_url.as_str().rsplit_once('/')?.0;
+        let dir = download_url.rsplit_once('/')?.0;
         let c = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().ok()?;
         let dj: serde_json::Value = c.get(format!("{dir}/delta.json")).send().await.ok()?.json().await.ok()?;
-        let recipe = Patch::parse(&dj, &update.version, &base_ver, &base_sha)?;
-        let url = format!("{}{}", crate::BASE, recipe.path);
+        let mac = &dj["mac"];
+        let ent = &mac["from"][base_ver.as_str()];
+        if ent["base_tar_sha256"].as_str() != Some(base_sha.as_str()) {
+            crate::remote_log("update.delta_skip", serde_json::json!({"base": base_ver, "why": "no patch for base"}));
+            return None;
+        }
+        let (sig, want_size) = (mac["tar_sig"].as_str()?.to_string(), mac["tar_size"].as_u64()? as usize);
+        let url = format!("{}{}", crate::BASE, ent["url"].as_str()?);
         let patch = match super::fetch(&url, tunnel_ok, progress).await {
             Ok(p) => p,
             Err(e) => { crate::remote_log("update.delta_fail", serde_json::json!({"stage": "download", "err": e})); return None; }
         };
         let pk = pubkey.to_string();
         let plen = patch.len();
-        let update = update.clone();
-        let res = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            let tar = recipe.restore(&patch, &base_tar)?;
-            super::verify(&tar, &recipe.signature, &pk)?;
-            // Tauri 2.14 verifies the compressed bytes again at install time.
-            // If recompression differs, fall back before attempting installation.
-            verified_gzip(&tar, |tgz| update.verify(tgz).is_ok())
-                .ok_or_else(|| "compressed package mismatch".to_owned())
+        let res = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>), String> {
+            let mut dec = zstd::stream::read::Decoder::with_ref_prefix(&patch[..], &base_tar).map_err(|e| e.to_string())?;
+            dec.window_log_max(31).map_err(|e| e.to_string())?;
+            let mut tar = Vec::with_capacity(want_size);
+            dec.read_to_end(&mut tar).map_err(|e| e.to_string())?;
+            super::verify(&tar, &sig, &pk)?;                    // подпись распакованного tar (CI, ключ Tauri)
+            let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(tar.len() / 2), flate2::Compression::fast());
+            gz.write_all(&tar).map_err(|e| e.to_string())?;
+            let tgz = gz.finish().map_err(|e| e.to_string())?;
+            Ok((tar, tgz))
         }).await.ok()?;
         match res {
-            Ok(tgz) => {
+            Ok((_, tgz)) => {
                 crate::remote_log("update.delta_ok", serde_json::json!({"from": base_ver, "patch_kb": plen / 1024,
                     "ms": t0.elapsed().as_millis() as u64}));
                 Some(tgz)

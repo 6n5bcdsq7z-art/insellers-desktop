@@ -67,18 +67,9 @@ mod tests {
     }
 }
 
-fn known_connection(name: &str) -> bool {
-    !matches!(name, "VPN с неизвестным состоянием" | "туннель с неизвестным маршрутом")
-}
-
-// Keep OS profile names local, including when a start error goes to telemetry.
-pub fn conflict_message(conflicts: &[String]) -> &'static str {
-    if conflicts.iter().any(|name| known_connection(name)) { "Активно другое подключение" }
-    else { "Не удалось проверить другое подключение" }
-}
-
 pub fn persistent_conflict(first: &[String], second: &[String]) -> bool {
-    second.iter().any(|name| first.contains(name) && known_connection(name))
+    second.iter().any(|name| first.contains(name) && !matches!(name.as_str(),
+        "VPN с неизвестным состоянием" | "туннель с неизвестным маршрутом"))
 }
 
 #[test]
@@ -88,6 +79,4 @@ fn distinguishes_transient_routes_and_inconclusive_queries() {
     assert!(persistent_conflict(&a, &a));
     assert!(!persistent_conflict(&a, &[]));
     assert!(!persistent_conflict(&unknown, &unknown));
-    assert_eq!(conflict_message(&unknown), "Не удалось проверить другое подключение");
-    assert_eq!(conflict_message(&["/path/<private profile>".into()]), "Активно другое подключение");
 }

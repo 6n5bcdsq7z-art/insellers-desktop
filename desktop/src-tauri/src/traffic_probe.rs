@@ -29,69 +29,6 @@ pub(crate) async fn partial_timeout_is_slow_urls(port: u16, received: u64, reaso
 
 /// After the helper installs its routes, use the OS route rather than the local
 /// proxy. This is a separate check: a working proxy does not prove TUN/DNS works.
-// Count only outcomes of existing control lookups. Keep the OS resolver,
-// no extra queries, no domain names or addresses in the journal.
-#[cfg(target_os = "macos")]
-#[derive(Default)]
-struct ProbeDns {
-    started: AtomicU64,
-    answered: std::sync::Arc<AtomicU64>,
-    failed: std::sync::Arc<AtomicU64>,
-}
-
-#[cfg(target_os = "macos")]
-impl reqwest::dns::Resolve for ProbeDns {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        self.started.fetch_add(1, Ordering::Relaxed);
-        let answered = self.answered.clone();
-        let failed = self.failed.clone();
-        Box::pin(async move {
-            match tokio::net::lookup_host((name.as_str(), 0)).await {
-                Ok(addrs) => {
-                    let values: Vec<_> = addrs.collect();
-                    if values.is_empty() { failed.fetch_add(1, Ordering::Relaxed); }
-                    else { answered.fetch_add(1, Ordering::Relaxed); }
-                    Ok(Box::new(values.into_iter()) as reqwest::dns::Addrs)
-                }
-                Err(error) => {
-                    failed.fetch_add(1, Ordering::Relaxed);
-                    Err(error.into())
-                }
-            }
-        })
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl ProbeDns {
-    fn classify(&self, probe: &mut (bool, u64, u64, String)) {
-        let n = self.started.load(Ordering::Relaxed);
-        if !probe.0 && probe.1 == 0 && n > 0 && self.answered.load(Ordering::Relaxed) == 0 {
-            if self.failed.load(Ordering::Relaxed) == n {
-                probe.3 = "tun_dns_error".into();
-            } else if probe.3 == "timeout" {
-                probe.3 = "tun_dns_timeout".into();
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub async fn check_bound(interface: &str, bytes: u64, budget: Duration) -> (bool, u64, u64, String) {
-    let urls = routed_targets(bytes);
-    let dns = std::sync::Arc::new(ProbeDns::default());
-    let client = reqwest::Client::builder().no_proxy().interface(interface).dns_resolver(dns.clone())
-        .redirect(reqwest::redirect::Policy::none()).build();
-    match client {
-        Ok(client) => {
-            let mut probe = read_urls(client, bytes, budget, &[&urls[0], &urls[1]]).await;
-            dns.classify(&mut probe);
-            probe
-        },
-        Err(_) => (false, 0, 0, "io".into()),
-    }
-}
-
 pub async fn check_routed(bytes: u64, budget: Duration) -> (bool, u64, u64, String) {
     let urls = routed_targets(bytes);
     check_routed_urls(bytes, budget, &[&urls[0], &urls[1]]).await
@@ -232,44 +169,4 @@ async fn read_origin(client: &reqwest::Client, url: &str, want: u64, budget: Dur
             Err(error) => return (false, got, elapsed(), if error.is_timeout() { "timeout" } else { "io" }.into()),
         }
     }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn unresolved_control_names_are_not_tls_failures() {
-    let d = ProbeDns::default();
-    for (started, answered, failed, bytes, want) in [
-        (0,0,0,0,"timeout"), (2,0,0,0,"tun_dns_timeout"), (2,0,1,0,"tun_dns_timeout"),
-        (2,0,2,0,"tun_dns_error"), (2,1,0,0,"timeout"), (2,0,0,64,"timeout")
-    ] {
-        d.started.store(started, Ordering::Relaxed);
-        d.answered.store(answered, Ordering::Relaxed);
-        d.failed.store(failed, Ordering::Relaxed);
-        let mut p = (false, bytes, 5001, "timeout".into());
-        d.classify(&mut p);
-        assert_eq!(p.3, want);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[tokio::test]
-async fn bound_probe_resolves_through_os_and_requires_payload() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = [0; 2048];
-        stream.read(&mut buf).await.unwrap();
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest").await.unwrap();
-    });
-    let dns = std::sync::Arc::new(ProbeDns::default());
-    let client = reqwest::Client::builder().no_proxy().interface("lo0")
-        .dns_resolver(dns.clone()).build().unwrap();
-    let url = format!("http://localhost:{port}/");
-    let mut p = read_urls(client, 4, Duration::from_secs(3), &[&url]).await;
-    dns.classify(&mut p);
-    assert!(p.0 && p.1 == 4);
-    assert!(dns.answered.load(Ordering::Relaxed) > 0);
-    task.await.unwrap();
 }
