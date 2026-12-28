@@ -1,7 +1,7 @@
 name: desktop
 run-name: Desktop ${{ inputs.request_id || github.run_id }}
 # Сборка INSELLERS VPN для Windows и macOS и публикация на vpn.insellers.su/app/desktop/.
-# Запуск: вручную (Actions → desktop → Run workflow) или пушем тега desktop-v*.
+# Запуск вручную владельцем через Actions → desktop → Run workflow.
 permissions:
   contents: write
 
@@ -31,18 +31,15 @@ on:
         required: false
         default: ""
       protocol_engines:
-        description: "Include real Naive/TUIC/Mieru/AnyTLS engines in a candidate only"
+        description: "Include the pinned protocol engines"
         type: boolean
         default: true
       stage:
         description: "candidate - собрать и загрузить, людям НЕ публиковать (выпуск - workflow promote); all - сразу всем"
         required: false
+        type: choice
+        options: [candidate, all]
         default: "candidate"
-  # A release tag is an explicit manual request. Ignore unattended API dispatches.
-  push:
-    tags:
-      - "desktop-v*"
-      - "desktop-release-*"
 
 # Выпуски выполняются по очереди.
 concurrency:
@@ -51,10 +48,9 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name == 'push' || inputs.owner_requested
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.owner_requested
     runs-on: ubuntu-latest
     outputs:
-      build: ${{ steps.c.outputs.build }}
       version: ${{ steps.c.outputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -78,12 +74,8 @@ jobs:
             gh api -X PUT "repos/${{ github.repository }}/contents/$record" --input "$RUNNER_TEMP/release-reservation.json" >/dev/null
           done
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "push" ] || [ -n "$(git log --since='25 hours ago' --format=%h -- desktop)" ]; then
-            echo build=true >> "$GITHUB_OUTPUT"; else echo build=false >> "$GITHUB_OUTPUT"; echo "desktop/ не менялась - сборки нет"; fi
-
   build:
     needs: changes
-    if: needs.changes.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -195,9 +187,9 @@ jobs:
           fi
           chmod +x "$out"/ins-helper-* "$out"/sing-box-*; ls -la "$out"
       - name: Stage pinned protocol engines in candidate
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.protocol_engines }}
+        if: ${{ inputs.protocol_engines }}
         env:
-          REQUESTED_STAGE: ${{ github.event.inputs.stage || (startsWith(github.ref_name, 'desktop-release-') && 'all' || 'candidate') }}
+          REQUESTED_STAGE: ${{ inputs.stage || 'candidate' }}
         run: |
           set -euo pipefail
           case "$REQUESTED_STAGE" in candidate|all) ;; *) echo "Unsupported release stage: $REQUESTED_STAGE"; exit 1 ;; esac
@@ -207,7 +199,7 @@ jobs:
           python3 ../ops/deploy/protocol_desktop_stage.py --desktop . --target "$target" --cache "$RUNNER_TEMP/protocol-archives" --output "$RUNNER_TEMP/protocol-bundle"
           echo "PROTOCOL_CONFIG=$RUNNER_TEMP/protocol-bundle/all/protocols.tauri.json" >> "$GITHUB_ENV"
       - name: Verify the actual Pegas executable version
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.protocol_engines }}
+        if: ${{ inputs.protocol_engines }}
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
@@ -347,9 +339,7 @@ jobs:
 
   publish:
     needs: [changes, build]
-    # 26.09: Linux не обязателен - Mac и Windows публикуются, даже если упала только Linux-сборка (проверка ниже: без
-    # файлов Mac/Windows публикации нет). Итог «что не собралось» пишет ночной скрипт владельцу.
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     concurrency: { group: desktop-publish, cancel-in-progress: false }   # публикации строго по очереди
     timeout-minutes: 45
@@ -369,10 +359,11 @@ jobs:
           KEY: ${{ secrets.DESKTOP_UPLOAD_KEY }}
           NOTES: ${{ github.event.inputs.notes }}
           NOTES_EN: ${{ github.event.inputs.notes_en }}
-          STAGE: ${{ github.event.inputs.stage || (startsWith(github.ref_name, 'desktop-release-') && 'all' || 'candidate') }}
+          STAGE: ${{ inputs.stage || 'candidate' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          case "$STAGE" in candidate|all) ;; *) exit 1 ;; esac
           cd art && ls -la
           up() { # имя на сервере без пробелов
             local src="$1" dst="$2"
@@ -443,7 +434,6 @@ jobs:
           latest["platforms"]["linux-x86_64-deb"] = {"signature": sig("$DEB.sig"), "url": base + "INSELLERS-VPN.deb"}
           json.dump(latest, open("latest.json", "w"), ensure_ascii=False)
           PY
-          # 29.09 (владелец: сборки каждые 3 ч, раскатка шагами): кандидат - latest.json в ветку ci-logs, людям не публикуем
           if [ "$STAGE" = "candidate" ]; then
             B64=$(base64 -w0 latest.json)
             gh api -X PUT "repos/${{ github.repository }}/contents/candidates/latest-$VER.json" -f message="candidate $VER" \

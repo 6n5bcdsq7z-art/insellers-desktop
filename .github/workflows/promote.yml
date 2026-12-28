@@ -1,6 +1,6 @@
 name: promote
 # 29.09 (владелец: раскатка шагами): выпустить людям собранного кандидата - latest.json из ветки ci-logs (candidates/) ->
-# /api/ci/desktop-publish. Запускает Hetzner (insellers-app-promote) после проверки у владельца; откат - ver прежней версии.
+# /api/ci/desktop-publish. Только по запросу владельца.
 permissions:
   contents: read
 on:
@@ -21,7 +21,7 @@ on:
 concurrency: { group: desktop-publish, cancel-in-progress: false }
 jobs:
   promote:
-    if: inputs.owner_requested
+    if: github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.owner_requested
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
