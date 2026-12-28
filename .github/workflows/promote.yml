@@ -6,6 +6,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      owner_requested:
+        description: "Владелец запросил этот запуск"
+        type: boolean
+        required: true
+        default: false
       ver:
         description: "версия кандидата, например 1.0.130"
         required: true
@@ -16,6 +21,7 @@ on:
 concurrency: { group: desktop-publish, cancel-in-progress: false }
 jobs:
   promote:
+    if: inputs.owner_requested
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

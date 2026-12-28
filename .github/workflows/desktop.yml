@@ -8,6 +8,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      owner_requested:
+        description: "Владелец запросил этот запуск"
+        type: boolean
+        required: true
+        default: false
       request_id:
         description: "Optional caller correlation ID"
         required: false
@@ -33,19 +38,20 @@ on:
         description: "candidate - собрать и загрузить, людям НЕ публиковать (выпуск - workflow promote); all - сразу всем"
         required: false
         default: "candidate"
-  # расписание GitHub (cron) ни разу не сработало - ночную сборку запускает таймер Hetzner insellers-desktop-nightly (04:15 UTC)
+  # A release tag is an explicit manual request. Ignore unattended API dispatches.
   push:
     tags:
       - "desktop-v*"
       - "desktop-release-*"
 
-# новая сборка отменяет ещё идущую старую (публикация при этом строго по очереди)
+# Выпуски выполняются по очереди.
 concurrency:
   group: desktop-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   changes:
+    if: github.event_name == 'push' || inputs.owner_requested
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.c.outputs.build }}
@@ -223,6 +229,18 @@ jobs:
           extra_args=()
           if [ -n "${PROTOCOL_CONFIG:-}" ]; then extra_args=(--config "$PROTOCOL_CONFIG"); fi
           npx tauri build ${{ matrix.args }} "${extra_args[@]}" 2>&1 | tee ../build-${{ matrix.os }}.log
+      - name: Sign the Debian updater package
+        if: runner.os == 'Linux'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          packages=(src-tauri/target/release/bundle/deb/*.deb)
+          [[ ${#packages[@]} == 1 && -s "${packages[0]}" ]]
+          if [[ ! -s "${packages[0]}.sig" ]]; then
+            node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$VER" "${packages[0]}" >/dev/null
+          fi
       - name: Build and sign Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
@@ -319,12 +337,13 @@ jobs:
       - name: Собрать файлы
         run: |
           mkdir -p ../out
-          find src-tauri/target -path '*/bundle/*' \( -name '*-setup.exe' -o -name '*-setup.exe.sig' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*.app.tar.sig' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.deb' \) -exec cp {} ../out/ \;
+          find src-tauri/target -path '*/bundle/*' \( -name '*-setup.exe' -o -name '*-setup.exe.sig' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' -o -name '*.app.tar.sig' -o -name '*.AppImage' -o -name '*.AppImage.sig' -o -name '*.deb' -o -name '*.deb.sig' \) -exec cp {} ../out/ \;
           ls -la ../out
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.os }}
           path: out/*
+          retention-days: 1
 
   publish:
     needs: [changes, build]
@@ -373,7 +392,7 @@ jobs:
           WIN=$(pick '*-setup.exe'); MACTGZ=$(pick '*.app.tar.gz'); DMG=$(pick '*.dmg')
           APPIMG=$(pick '*.AppImage'); DEB=$(pick '*.deb')
           MACTARSIG=$(pick '*.app.tar.sig')
-          for required in "$WIN" "$MACTGZ" "$DMG" "$APPIMG" "$DEB" "$MACTARSIG" "$WIN.sig" "$MACTGZ.sig" "$APPIMG.sig"; do
+          for required in "$WIN" "$MACTGZ" "$DMG" "$APPIMG" "$DEB" "$MACTARSIG" "$WIN.sig" "$MACTGZ.sig" "$APPIMG.sig" "$DEB.sig"; do
             [[ -n "$required" && -s "$required" ]] || { echo "Missing required release artifact"; exit 1; }
           done
           verify() {
@@ -384,6 +403,7 @@ jobs:
           verify "$WIN" "$WIN.sig"
           verify "$MACTGZ" "$MACTGZ.sig"
           verify "$APPIMG" "$APPIMG.sig"
+          verify "$DEB" "$DEB.sig"
           gunzip -c "$MACTGZ" > "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
           verify "$RUNNER_TEMP/INSELLERS-VPN.app.tar" "$MACTARSIG"
           rm -f "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
@@ -420,6 +440,7 @@ jobs:
           }
           if "$APPIMG":
               latest["platforms"]["linux-x86_64"] = {"signature": sig("$APPIMG.sig"), "url": base + "INSELLERS-VPN.AppImage"}
+          latest["platforms"]["linux-x86_64-deb"] = {"signature": sig("$DEB.sig"), "url": base + "INSELLERS-VPN.deb"}
           json.dump(latest, open("latest.json", "w"), ensure_ascii=False)
           PY
           # 29.09 (владелец: сборки каждые 3 ч, раскатка шагами): кандидат - latest.json в ветку ci-logs, людям не публикуем
@@ -434,7 +455,7 @@ jobs:
             -H "X-CI-Key: $KEY" "https://vpn.insellers.su/api/ci/desktop-publish" | tee -a ../publish.log
           manifest=$(curl -fsS --retry 4 -H 'Cache-Control: no-cache' "https://vpn.insellers.su/app/desktop/latest.json?verify=$VER")
           jq -e --arg version "$VER" '.version == $version and
-            (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64") and has("linux-x86_64"))' <<<"$manifest" >/dev/null
+            (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64") and has("linux-x86_64") and has("linux-x86_64-deb"))' <<<"$manifest" >/dev/null
           jq -r '.platforms[].url' <<<"$manifest" | sort -u | while read -r url; do
             curl -fsSI --retry 3 "$url" >/dev/null
           done
