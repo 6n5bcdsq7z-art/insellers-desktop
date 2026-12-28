@@ -20,7 +20,12 @@ pub fn engine_error(bytes: &[u8]) -> Option<&'static str> {
     else { None }
 }
 fn reason(v: &str) -> &'static str {
-    if v == "ENGINE_AUTH" { "Движок отклонил реквизиты доступа" }
+    if v == "tun_dns_timeout" { "За время проверки DNS не вернул адреса контрольных сайтов" }
+    else if v == "tun_dns_error" { "DNS не смог определить адреса контрольных сайтов" }
+    else if v == "tun_route_pending" { "Маршрут системного туннеля ещё не готов" }
+    else if v == "tun_dns_pending" { "DNS системного туннеля ещё не готов" }
+    else if v == "tun_path_changed" { "Маршрут изменился во время проверки" }
+    else if v == "ENGINE_AUTH" { "Движок отклонил реквизиты доступа" }
     else if v == "ENGINE_TLS" { "Ошибка защищённого соединения движка" }
     else if v == "ENGINE_DNS" { "Движок не смог определить адрес сайта" }
     else if v == "ENGINE_ROUTE" { "Движку недоступен сетевой маршрут" }

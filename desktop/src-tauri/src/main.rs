@@ -15,8 +15,11 @@ mod check;
 mod probe;
 mod tun;
 mod upd;
+mod update_package;
 mod telemetry;
 mod private_file;
+mod local_routes;
+mod route_editor;
 mod failure_reports;
 use private_file::write_private;
 
@@ -554,8 +557,15 @@ fn access_left_text(lang: &str) -> String {
     }
 }
 
+fn is_deb_install() -> bool {
+    #[cfg(target_os = "linux")]
+    { matches!(tauri::utils::platform::bundle_type(), Some(tauri::utils::config::BundleType::Deb)) }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
 /// Мост для страницы: те же методы, что у Android (window.InsellersNative).
-fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
+fn init_script(token: &str, version: &str, bridge_nonce: &str, deb: bool) -> String {
     let tok = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
     let ver = serde_json::to_string(version).unwrap_or_else(|_| "\"\"".into());
     let prefs_js = prefs().to_string();
@@ -591,8 +601,23 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     commands.push("/__native/" + cmd + "?n=" + {nonce_js} + "&a=" + encodeURIComponent(JSON.stringify(args || {{}})));
     if (!sending) flushCommand();
   }};
+  var conflictShown = false, conflictOpen = false;
   window.addEventListener("ins:vpn", function (event) {{
     if (event.detail.state !== "connected") window.__INS_TRAFFIC = null;
+    if (event.detail.state === "connecting") conflictShown = false;
+  }});
+  window.addEventListener("ins:desktop-vpn-conflict", function () {{
+    if (conflictShown || conflictOpen || typeof window.insDialog !== "function") return;
+    conflictShown = conflictOpen = true;
+    var t = function (key) {{
+      return (window.__INS_I18N || {{}})[key] || (typeof window.T === "function" ? window.T(key) : key);
+    }};
+    var closed = function () {{ conflictOpen = false; }};
+    window.insDialog({{
+      title: t("Активно другое подключение"),
+      text: t("Не удалось подключиться. Если включён другой VPN - выключите его и нажмите «Включить» ещё раз"),
+      ok: t("Понятно"), cancel: false, close: true
+    }}).then(closed, closed);
   }});
   var samples = [], probeStage = "";
   window.addEventListener("ins:probe-stage", function (event) {{ probeStage = event.detail; }});
@@ -601,6 +626,15 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
   }});
   window.addEventListener("ins:device-samples", function (event) {{
     if (Array.isArray(event.detail)) samples = samples.concat(event.detail).slice(-80);
+  }});
+  // Use only entries created by the Mini App. Never navigate back to
+  // a splash page or login from the root of the user-visible stack.
+  window.addEventListener("keydown", function (e) {{
+    if (e.defaultPrevented || e.repeat || e.isComposing || !e.isTrusted) return;
+    if (e.key !== "BrowserBack" && !(e.altKey && e.key === "ArrowLeft") && !(e.metaKey && e.key === "[")) return;
+    e.preventDefault();
+    var state = history.state;
+    if (state && (state.insDialog || state.insSheet || state.insPage)) history.back();
   }});
   // Only a trusted Connect/protocol click authorizes replacing another VPN.
   // Automatic web retries use the same bridge but must not take over the network.
@@ -629,6 +663,7 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     supportsAutoOpen: function () {{ return true; }},
     getPref: function (k) {{ return !!(window.__INS_PREFS || {{}})[k]; }},
     setPref: function (k, v) {{ (window.__INS_PREFS = window.__INS_PREFS || {{}})[k] = !!v; inv("set_pref", {{ key: k, value: !!v }}); }},
+    openLocalRoutes: function () {{ inv("open_local_routes"); }},
     openExternal: function (u) {{ inv("open_external", {{ url: u }}); }},
     connect: function () {{ var manual = Date.now() < manualConnectUntil; manualConnectUntil = 0; inv("vpn_connect", {{ user_requested: manual }}); }},
     disconnect: function () {{ inv("vpn_disconnect"); }},
@@ -657,6 +692,57 @@ fn init_script(token: &str, version: &str, bridge_nonce: &str) -> String {
     probeVariants: function () {{ probeStage = "subscription"; inv("probe_variants"); }},
     probeVariantsBackground: function () {{ inv("probe_variants_background"); }}
   }};
+  if ({deb}) {{
+    // The shared banner only compares versions. DEB needs the native check
+    // because the generic Linux entry points at an incompatible AppImage.
+    delete window.InsellersNative.checkUpdate;
+    var checkingDeb = false, debDialog = false;
+    function debText(key) {{
+      return (window.__INS_I18N || {{}})[key] || (typeof window.T === "function" ? window.T(key) : key);
+    }}
+    function debStatus(text, busy) {{
+      var button = document.getElementById("st-check-update");
+      if (!button) return;
+      button.disabled = !!busy;
+      var label = button.querySelector("small");
+      if (label) label.textContent = "DEB · " + text;
+    }}
+    document.addEventListener("click", function (event) {{
+      if (!event.target || !event.target.closest || !event.target.closest('#st-check-update')) return;
+      event.stopImmediatePropagation();
+      if (!event.isTrusted || checkingDeb || debDialog) return;
+      checkingDeb = true;
+      debStatus(debText("ПРОВЕРЯЕМ ОБНОВЛЕНИЕ…"), true);
+      inv("check_update", {{manual:false}});
+    }}, true);
+    window.addEventListener("ins:update", function (event) {{
+      var version = (event.detail || {{}}).version;
+      if (!version) return;
+      var offer = debText("Доступно обновление %s").replace("%s", version);
+      debStatus(offer, false);
+      var asked = checkingDeb;
+      checkingDeb = false;
+      if (!asked || debDialog || typeof window.insDialog !== "function") return;
+      debDialog = true;
+      window.insDialog({{title:offer, text:"INSELLERS VPN · DEB", ok:debText("ОБНОВИТЬ"), cancel:debText("ПОЗЖЕ"), close:true}})
+        .then(function (ok) {{
+          debDialog = false;
+          if (ok) window.InsellersNative.installUpdate();
+        }});
+    }});
+    window.addEventListener("ins:update-progress", function (event) {{
+      var d = event.detail || {{}};
+      checkingDeb = false;
+      window.__INS_UPDATING = d.stage === "download" || d.stage === "install";
+      if (d.stage === "error") {{
+        debStatus(debText(d.msg === "none" ? "Доступных обновлений нет" :
+          d.msg === "unsupported" ? "Недоступно" : d.msg === "check" ? "Не удалось проверить обновление" :
+          "Не удалось скачать или проверить обновление."), false);
+      }} else if (d.stage === "download") {{
+        debStatus(debText("Загружаем обновление") + " " + d.pct + "%", true);
+      }} else if (d.stage === "install") debStatus(debText("Устанавливаем…"), true);
+    }});
+  }}
   // 30.09 (владелец: чёрный экран на Mac): сторож. Сначала IPC Tauri, не вышло - переход /__native/ (перехватывает приложение).
   var send = function (cmd, args) {{
     try {{
@@ -793,7 +879,7 @@ fn build_main(app: &AppHandle) -> tauri::Result<()> {
         .inner_size(430.0, 880.0)
         .min_inner_size(380.0, 700.0)
         .resizable(true)
-        .initialization_script(&init_script(&token, &version, &bridge_nonce))
+        .initialization_script(&init_script(&token, &version, &bridge_nonce, is_deb_install()))
         .initialization_script(&format!("window.__INS_V = {};", serde_json::to_string(&version).unwrap_or_default()))
         // 26.09: после перезагрузки страницы (обновление веб-части, заставка → сайт) она не знала, что VPN уже включён
         // (состояние приходит только событиями) - и её «автоподключение» перезапускало рабочее подключение
@@ -1026,7 +1112,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         if let Ok(j) = r.json::<serde_json::Value>().await {
                             let remote = j.get("version").and_then(|v| v.as_str()).unwrap_or("");
                             let p = |v: &str| v.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-                            upd_ready = !remote.is_empty() && p(remote) > p(&my_ver);
+                            upd_ready = !remote.is_empty() && p(remote) > p(&my_ver)
+                                && (!is_deb_install() || update_package::deb_available(&j));
                         }
                     }
                 }
@@ -1114,6 +1201,7 @@ async fn native_cmd(app: AppHandle, cmd: &str, arg: serde_json::Value) {
             }
         }
         "vpn_disconnect" => vpn_disconnect(app),
+        "open_local_routes" => { let _ = route_editor::open(&app); }
         "set_pref" => set_pref(&app, arg["key"].as_str().unwrap_or_default(), arg["value"].as_bool().unwrap_or(false)),
         // 02.10 (владелец): тема страницы - фон окна и заставка под неё (запоминается в prefs.json)
         // 02.10 (владелец): язык страницы - заставка на нём при следующем запуске (prefs.json)
@@ -1364,10 +1452,11 @@ async fn updater_check(app: &AppHandle, via_tunnel: bool) -> Result<Option<tauri
 
 #[tauri::command]
 async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, String> {
-    if manual.unwrap_or(false) {
+    let interactive = manual.unwrap_or(false) || (is_deb_install() && manual.is_some());
+    if interactive {
         if UPD_CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) { return Ok(true); }   // проверка по кнопке уже идёт
     }
-    let _cg = if manual.unwrap_or(false) { Some(CheckGuard) } else { None };
+    let _cg = interactive.then(|| CheckGuard);
     let res = match updater_check(&app, false).await {
         Err(e) if vpn_running(&app) => {
             remote_log("update.check_tunnel", serde_json::json!({"err": e}));
@@ -1377,10 +1466,15 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
     };
     match res {
         Ok(Some(update)) => {
+            if is_deb_install() && !(update_package::deb_available(&update.raw_json)
+                && update_package::deb_package(&update.version, update.download_url.as_str(), &update.signature)) {
+                update_page(&app, "error", "unsupported");
+                return Ok(false);
+            }
             if manual.unwrap_or(false) {
                 // по кнопке: качаем (VPN работает — раньше гасили его ДО загрузки, и сеть пропадала, а экран
                 // писал «Защищено»), проверяем подпись (плагин), ставим, гасим VPN и перезапускаемся;
-                // после перезапуска VPN включится сам, если был включён
+                // после перезапуска пользователь сам выбирает момент подключения
                 let was_on = vpn_running(&app);
                 let w = app.get_webview_window("main");
                 let emit = |pct: u64, stage: &str| {
@@ -1399,7 +1493,7 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
                 let pubkey = app.config().plugins.0.get("updater").and_then(|u| u.get("pubkey")).and_then(|k| k.as_str()).unwrap_or("").to_string();
                 // 27.09 (п.17): Mac - сначала дельта (патч ~2 МБ от установленной версии, подпись tar проверена внутри)
                 #[cfg(target_os = "macos")]
-                let delta = upd::delta::try_update(update.download_url.as_str(), &pubkey, was_on, |p| emit(p, "download")).await;
+                let delta = upd::delta::try_update(&update, &pubkey, was_on, |p| emit(p, "download")).await;
                 #[cfg(not(target_os = "macos"))]
                 let delta: Option<Vec<u8>> = None;
                 let bytes = if let Some(b) = delta { b } else {
@@ -1422,7 +1516,7 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
                 // база для следующего дельта-обновления — только после успешной установки этой версии
                 #[cfg(target_os = "macos")]
                 {
-                    let (bc, v) = (bytes.clone(), update.version.clone());
+                    let (bc, v) = (bytes, update.version.clone());
                     let _ = tauri::async_runtime::spawn_blocking(move || upd::delta::save_base_from_tgz(&bc, &v)).await;
                 }
                 vpn::stop(&app);
@@ -1439,14 +1533,14 @@ async fn check_update(app: AppHandle, manual: Option<bool>) -> Result<bool, Stri
         // установщик в браузере), в журнал update.none / update.fail. Бывает, когда страница знает о кандидате, а проверка
         // обновлений ходит без токена (сборки до 1.0.130) или через туннель с адреса сервера.
         Ok(None) => {
-            if manual.unwrap_or(false) {
+            if interactive {
                 update_page(&app, "error", "none");
                 remote_log("update.none", serde_json::json!({"cur": env!("CARGO_PKG_VERSION"), "token": !load_token().is_empty()}));
             }
             Ok(false)
         }
         Err(e) => {
-            if manual.unwrap_or(false) {
+            if interactive {
                 update_page(&app, "error", "check");
                 remote_log("update.fail", serde_json::json!({"err": e, "stage": "check"}));
             }
@@ -1467,8 +1561,9 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(vpn::VpnState::default())
         .invoke_handler(tauri::generate_handler![login, logout, set_token, open_external, check_update, vpn_connect, vpn_disconnect,
-                                                 page_alive, page_failed, page_crashed, server_ok, splash_report])
+                                                 page_alive, page_failed, page_crashed, server_ok, splash_report, route_editor::edit_routes])
         .on_window_event(|window, event| {
+            if window.label() == route_editor::LABEL { return; }
             // закрытие окна — сворачиваем в трей, VPN продолжает работать; выход — через меню значка
             if let tauri::WindowEvent::CloseRequested { api, .. } = event { let _ = window.hide(); api.prevent_close(); }
             // 30.09: окно снова перед глазами - сторож отсчитывает 15 с заново (таймеры скрытой страницы спят)

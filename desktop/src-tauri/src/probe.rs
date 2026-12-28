@@ -542,9 +542,12 @@ async fn site_checks(port: u16, socks: bool, enabled: bool) -> (Value, Value) {
             while body.len() < 24576 {
                 let Some(chunk) = response.chunk().await.ok()? else { break; };
                 body.extend_from_slice(&chunk[..chunk.len().min(24576-body.len())]);
+                if domain == "chatgpt.com" { continue; }
                 if domain != "instagram.com" && !body.is_empty() { return Some(true); }
                 if instagram_page(&body) { return Some(true); }
             }
+            // Inspect only the bounded anonymous landing page, never a user session.
+            if domain == "chatgpt.com" { return chatgpt_page(&body).then_some(true); }
             return None;
         }
         None
@@ -595,6 +598,13 @@ fn allowed_site(url: &reqwest::Url, domain: &str) -> bool {
     url.scheme() == "https" && url.port_or_known_default() == Some(443)
         && url.username().is_empty() && url.password().is_none()
         && url.host_str().is_some_and(|h| h == domain || h.ends_with(&format!(".{domain}")))
+}
+
+fn chatgpt_page(body: &[u8]) -> bool {
+    let html = String::from_utf8_lossy(body).to_ascii_lowercase();
+    html.contains("<html") && (html.contains("<title>chatgpt") || html.contains("cdn.oaistatic.com/"))
+        && !["cf-chl-", "challenge-platform", "just a moment", "access denied", "unsupported_country"]
+            .iter().any(|marker| html.contains(marker))
 }
 
 fn instagram_page(body: &[u8]) -> bool {

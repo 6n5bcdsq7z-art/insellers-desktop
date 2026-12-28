@@ -14,6 +14,8 @@ names=['is_hy','is_proxy','path_tag','tune']
 if 'fn refresh_physical_binding(' in s:names.extend(['refresh_physical_binding','physical_interface'])
 body='\n'.join(function(n) for n in names).replace('#[cfg(target_os = "macos")]','')
 loop=block(s.index('for mut cfg in raw_cands {',s.index('async fn xray_candidates('))).replace('#[cfg(target_os = "macos")]','')
+body+='\n#[path='+json.dumps(str(root/'src-tauri/src/session_traffic.rs'))+'] mod session_traffic;\n'
+body+=s[s.index('const METRICS_PORT:'):].split(';',1)[0]+';\n'
 body+='''
 fn mac_physical_if_when_hijacked()->Option<String>{Some("en7".into())}
 fn add_probe_rule(_: &mut Value){}
@@ -60,5 +62,5 @@ if 'fn refresh_physical_binding(' in s:
 }
 '''
 with tempfile.TemporaryDirectory(prefix='vpn-interface-regression-') as td:
- p=Path(td);(p/'src').mkdir();(p/'Cargo.toml').write_text('[package]\nname="vpn-interface-regression"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nserde_json="1"\n');shutil.copyfile(root/'src-tauri/Cargo.lock',p/'Cargo.lock');(p/'src/lib.rs').write_text('use serde_json::{Value,json};\n'+body)
+ p=Path(td);(p/'src').mkdir();(p/'Cargo.toml').write_text('[package]\nname="vpn-interface-regression"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nserde_json="1"\n');shutil.copyfile(root/'tests/native-bridge-regression/Cargo.lock',p/'Cargo.lock');(p/'src/lib.rs').write_text('use serde_json::{Value,json};\n'+body)
  subprocess.run(['cargo','test','--quiet','--manifest-path',str(p/'Cargo.toml')],check=True)

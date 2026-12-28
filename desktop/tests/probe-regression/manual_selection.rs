@@ -8,6 +8,13 @@ pub fn run() {
     assert_eq!(pick_config(json!([hy.clone(),reality.clone()]), "reality")["outbounds"][0]["tag"], "reality");
     assert_eq!(pick_config(json!([reality.clone(),hy.clone()]), "hysteria2")["outbounds"][0]["tag"], "hy");
     assert_eq!(pick_config(json!([hy.clone(),http.clone()]), "xhttp")["outbounds"][0]["tag"], "http");
+    for alias in ["hy2","hysteria","cfg:AUTO|hy2|-","cfg:NL-1|hy2|-"] {
+        assert!(manual_choice(alias));
+        assert!(pick_config(reality.clone(),alias).is_null());
+        assert_eq!(pick_config(json!([reality.clone(),hy.clone()]),alias)["outbounds"][0]["tag"],"hy");
+        let mixed=json!({"outbounds":[reality["outbounds"][0],hy["outbounds"][0]]});
+        assert_eq!(pick_config(mixed,alias)["outbounds"],hy["outbounds"]);
+    }
     for (raw, choice) in [(hy.clone(),"reality"),(reality.clone(),"hysteria2"),(hy.clone(),"xhttp"),(grpc,"reality")] {
         assert!(pick_config(raw, choice).is_null(), "missing {choice} must not select another protocol");
     }

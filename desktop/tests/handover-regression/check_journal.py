@@ -36,7 +36,7 @@ fn remote_log(_: &str,data:Value){EVENTS.lock().unwrap().push(data);}
  assert!(!serde_json::to_string(&*events).unwrap().contains("SECRET"));
 }
 #[test]fn actual_protocol_labels_are_not_all_reality(){
- for (protocol,network,security,want) in [("trojan","tcp","tls","trojan"),("vmess","ws","tls","vmess"),("vless","tcp","reality","reality"),("vless","xhttp","reality","xhttp"),("vless","tcp","tls","vless")] {
+ for (protocol,network,security,want) in [("trojan","tcp","tls","trojan"),("vmess","tcp","tls","vmess"),("vmess","ws","tls","vmess-ws"),("trojan","ws","tls","trojan-ws"),("vless","grpc","tls","vless-grpc"),("vless","tcp","reality","reality"),("vless","xhttp","reality","xhttp"),("vless","tcp","tls","vless")] {
  let c=json!({"outbounds":[{"tag":"proxy","protocol":protocol,"settings":{"servers":[{"address":"192.0.2.1"}]},"streamSettings":{"network":network,"security":security}}]});
  assert_eq!(path_desc(&c),format!("{want}@192.0.2.1"));
  }
