@@ -83,7 +83,7 @@ jobs:
           - os: windows-latest
             args: "--bundles nsis"
             rust_targets: ""
-          - os: macos-15-intel
+          - os: macos-15
             args: "--target universal-apple-darwin --bundles app,dmg"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
           - os: ubuntu-22.04
@@ -413,6 +413,19 @@ jobs:
           for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
           cat ../up*.log >> ../publish.log || true
           [ $fail = 0 ] || { echo "upload failed"; exit 1; }
+          verify_remote() {
+            local expected actual
+            expected=$(sha256sum "$1" | cut -d' ' -f1)
+            actual=$(curl -fsS --max-time 300 "https://vpn.insellers.su/app/desktop/v/$VER/$2" | sha256sum | cut -d' ' -f1)
+            test "$expected" = "$actual"
+            echo "verified $2 $expected" | tee -a ../publish.log
+          }
+          verify_remote "$WIN" INSELLERS-VPN-setup.exe
+          verify_remote "$DMG" INSELLERS-VPN.dmg
+          verify_remote "$MACTGZ" INSELLERS-VPN-mac.app.tar.gz
+          verify_remote "$DEB" INSELLERS-VPN.deb
+          verify_remote "$APPIMG" INSELLERS-VPN.AppImage
+          verify_remote "$MACTARSIG" INSELLERS-VPN-mac.app.tar.sig
           python3 - <<PY
           import json, datetime, os
           sig = lambda f: open(f).read().strip()
@@ -446,6 +459,7 @@ jobs:
           manifest=$(curl -fsS --retry 4 -H 'Cache-Control: no-cache' "https://vpn.insellers.su/app/desktop/latest.json?verify=$VER")
           jq -e --arg version "$VER" '.version == $version and
             (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64") and has("linux-x86_64") and has("linux-x86_64-deb"))' <<<"$manifest" >/dev/null
+          jq -e --slurpfile expected latest.json '.platforms == $expected[0].platforms' <<<"$manifest" >/dev/null
           jq -r '.platforms[].url' <<<"$manifest" | sort -u | while read -r url; do
             curl -fsSI --retry 3 "$url" >/dev/null
           done
