@@ -1,8 +1,9 @@
 name: desktop
-run-name: Desktop ${{ inputs.request_id || github.run_id }}
+run-name: Resume 1.0.239 ${{ inputs.request_id || github.run_id }}
 # Сборка INSELLERS VPN для Windows и macOS и публикация на vpn.insellers.su/app/desktop/.
 # Запуск вручную владельцем через Actions → desktop → Run workflow.
 permissions:
+  actions: read
   contents: write
 
 on:
@@ -53,42 +54,49 @@ jobs:
     outputs:
       version: ${{ steps.c.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - id: c
+      - name: Require existing 1.0.239 reservation and successful signed jobs
+        id: c
         env:
-          REQUESTED_VERSION: ${{ inputs.release_version }}
           GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.release_version }}
+          STAGE: ${{ inputs.stage }}
+          WITH_PROTOCOLS: ${{ inputs.protocol_engines }}
         run: |
-          git fetch --no-tags origin ci-logs:refs/remotes/origin/ci-logs
-          git ls-tree -r --name-only refs/remotes/origin/ci-logs candidates > "$RUNNER_TEMP/desktop-release-files"
-          python3 .github/test_release_version.py
-          VER=$(python3 .github/release_version.py --requested="$REQUESTED_VERSION" --run-number "$GITHUB_RUN_NUMBER" --files "$RUNNER_TEMP/desktop-release-files")
-          python3 - "$VER" "$RUNNER_TEMP/release-reservation.json" <<'PY'
-          import base64,json,os,sys
-          version=sys.argv[1]
-          metadata={'version':version,'build_run':int(os.environ['GITHUB_RUN_ID']),'source_commit':os.environ['GITHUB_SHA']}
-          json.dump({'message':'reserve desktop '+version,'branch':'ci-logs','content':base64.b64encode(json.dumps(metadata).encode()).decode()},open(sys.argv[2],'w'))
-          PY
-          for record in "candidates/reserved-$VER.json" "builds/by-run/$GITHUB_RUN_ID.json"; do
-            gh api -X PUT "repos/${{ github.repository }}/contents/$record" --input "$RUNNER_TEMP/release-reservation.json" >/dev/null
+          set -euo pipefail
+          test "$REQUESTED" = "1.0.239"
+          test "$STAGE" = all
+          test "$WITH_PROTOCOLS" = true
+          SOURCE=2397434ac219bd1b50e607565ecd6350631df2fe
+          RUN=52332282932
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/actions/runs/$RUN" | jq -e --arg sha "$SOURCE" '
+            .head_sha == $sha and .status == "completed" and
+            (.conclusion == "failure" or .conclusion == "cancelled") and
+            .path == ".github/workflows/desktop.yml" and .head_branch == "main" and
+            .event == "workflow_dispatch"' >/dev/null
+          gh api "$repo/actions/runs/$RUN/jobs" | jq -e '
+            (.jobs | any((.name | startswith("build (windows-latest")) and .conclusion=="success")) and
+            (.jobs | any((.name | startswith("build (ubuntu-22.04")) and .conclusion=="success")) and
+            (.jobs | any((.name | startswith("build (macos-")) and .conclusion=="cancelled")) and
+            (.jobs | all(.name != "publish" or .conclusion == "skipped" or .conclusion == "cancelled"))' >/dev/null
+          for record in "candidates/reserved-$REQUESTED.json" "builds/by-run/$RUN.json"; do
+            gh api "$repo/contents/$record?ref=ci-logs" --jq .content | base64 -d | jq -e --arg sha "$SOURCE" '
+              .version=="1.0.239" and .build_run==52332282932 and .source_commit==$sha' >/dev/null
           done
-          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          gh api "$repo/actions/runs/$RUN/artifacts" | jq -e '
+            (.artifacts | length == 2) and
+            (.artifacts | any(.id==18064503651 and .expired==false and .digest=="sha256:eaede97ee07ca244b3940734856d4d9bd254fe20b49faebef40f112085acd85c")) and
+            (.artifacts | any(.id==18064299518 and .expired==false and .digest=="sha256:d9172bc304c47e1a02b6032ebe773756be59d8810968c023546a15c1e9ecdcb5"))' >/dev/null
+          curl -fsS --retry 3 -H 'Cache-Control: no-cache' "https://vpn.insellers.su/app/desktop/latest.json?verify=$RUN" | jq -e '.version=="1.0.238"' >/dev/null
+          echo "version=$REQUESTED" >> "$GITHUB_OUTPUT"
   build:
     needs: changes
     strategy:
-      fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            args: "--bundles nsis"
-            rust_targets: ""
-          - os: macos-15-intel
+          - os: macos-15
             args: "--target universal-apple-darwin --bundles app,dmg"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-          - os: ubuntu-22.04
-            args: "--bundles appimage,deb"
-            rust_targets: ""
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -96,6 +104,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 2397434ac219bd1b50e607565ecd6350631df2fe
+          persist-credentials: false
       - name: Номер версии (1.0.(100 + номер запуска) - новее 1.0.36 из основного репо)
         env:
           RELEASE_VERSION: ${{ needs.changes.outputs.version }}
@@ -346,14 +357,22 @@ jobs:
     steps:
       # The artifact archive contains binaries and signatures. The verifier comes from this commit.
       - uses: actions/checkout@v4
-        with: { persist-credentials: false }
+        with: { persist-credentials: false, ref: 2397434ac219bd1b50e607565ecd6350631df2fe }
       - name: Номер версии (1.0.(100 + номер запуска) - новее 1.0.36 из основного репо)
         env:
           RELEASE_VERSION: ${{ needs.changes.outputs.version }}
         run: echo "VER=$RELEASE_VERSION" >> "$GITHUB_ENV"
         shell: bash
       - uses: actions/download-artifact@v4
-        with: { path: art, merge-multiple: true }
+        with: { path: art, name: bundle-macos-15 }
+      - name: Reuse the exact signed Linux and Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          path: art
+          run-id: 52332282932
+          github-token: ${{ github.token }}
+          pattern: bundle-*
+          merge-multiple: true
       - name: Загрузить на vpn.insellers.su
         env:
           KEY: ${{ secrets.DESKTOP_UPLOAD_KEY }}
@@ -398,6 +417,9 @@ jobs:
           gunzip -c "$MACTGZ" > "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
           verify "$RUNNER_TEMP/INSELLERS-VPN.app.tar" "$MACTARSIG"
           rm -f "$RUNNER_TEMP/INSELLERS-VPN.app.tar"
+          for item in "$WIN" "$DEB" "$APPIMG" "$DMG"; do
+            [[ "$item" == *"$VER"* ]] || exit 1
+          done
           # Save PIDs at launch. A fast failure may already be absent from jobs -p.
           pids=()
           # Preserve per-file upload diagnostics even if one upload exits early
@@ -413,6 +435,19 @@ jobs:
           for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
           cat ../up*.log >> ../publish.log || true
           [ $fail = 0 ] || { echo "upload failed"; exit 1; }
+          verify_remote() {
+            local expected actual
+            expected=$(sha256sum "$1" | cut -d' ' -f1)
+            actual=$(curl -fsS --max-time 300 "https://vpn.insellers.su/app/desktop/v/$VER/$2" | sha256sum | cut -d' ' -f1)
+            test "$expected" = "$actual"
+            echo "verified $2 $expected" | tee -a ../publish.log
+          }
+          verify_remote "$WIN" INSELLERS-VPN-setup.exe
+          verify_remote "$DMG" INSELLERS-VPN.dmg
+          verify_remote "$MACTGZ" INSELLERS-VPN-mac.app.tar.gz
+          verify_remote "$DEB" INSELLERS-VPN.deb
+          verify_remote "$APPIMG" INSELLERS-VPN.AppImage
+          verify_remote "$MACTARSIG" INSELLERS-VPN-mac.app.tar.sig
           python3 - <<PY
           import json, datetime, os
           sig = lambda f: open(f).read().strip()
@@ -420,7 +455,7 @@ jobs:
           mac = {"signature": sig("$MACTGZ.sig"), "url": base + "INSELLERS-VPN-mac.app.tar.gz"}
           latest = {
             "version": os.environ["VER"],
-            "build_run": int(os.environ["GITHUB_RUN_ID"]), "source_commit": os.environ["GITHUB_SHA"],
+            "build_run": 52332282932, "completion_run": int(os.environ["GITHUB_RUN_ID"]), "source_commit": "2397434ac219bd1b50e607565ecd6350631df2fe",
             "notes": os.environ.get("NOTES") or "Обновление INSELLERS VPN",
             **({"notes_en": os.environ["NOTES_EN"]} if os.environ.get("NOTES_EN", "").strip() else {}),
             "pub_date": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
@@ -446,6 +481,7 @@ jobs:
           manifest=$(curl -fsS --retry 4 -H 'Cache-Control: no-cache' "https://vpn.insellers.su/app/desktop/latest.json?verify=$VER")
           jq -e --arg version "$VER" '.version == $version and
             (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64") and has("linux-x86_64") and has("linux-x86_64-deb"))' <<<"$manifest" >/dev/null
+          jq -e --slurpfile expected latest.json '.platforms == $expected[0].platforms' <<<"$manifest" >/dev/null
           jq -r '.platforms[].url' <<<"$manifest" | sort -u | while read -r url; do
             curl -fsSI --retry 3 "$url" >/dev/null
           done
